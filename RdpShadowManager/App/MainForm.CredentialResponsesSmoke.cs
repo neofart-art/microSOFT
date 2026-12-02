@@ -76,6 +76,13 @@ internal sealed partial class MainForm
                 Check(confirmations==1 && deletions==1 && form.credentialStatus.ForeColor==Color.ForestGreen
                     && form.credentialStatus.Text.Contains("Удалено записей: 2"), "Verified service-stderr flow must succeed");
             else Check(deletions==1 && form.credentialResultUnknown && form.credentialStatus.Text.Contains("не подтверждён"), "Deletion error/mismatch must never claim success");
+            var journalWindow = form.OpenDiagnostics();
+            string journal = journalWindow.Journal;
+            Check(!journal.Contains("fixture-secret") && journal.Contains("stderr:"), "Classified stderr must be logged without secrets");
+            if (scenario=="error") Check(journal.Contains("PowerShell / ошибка") && journal.Contains("stderr содержит"), "Log must identify actual transport error and failed gate");
+            if (scenario=="session") Check(journal.Contains("ID сеанса не совпал: ожидался 41, получен 42"), "Log must identify session mismatch");
+            if (scenario=="success") Check(journal.Contains("PowerShell / служебный") && journal.Contains("Удалено записей: 2"), "Service output and verified completion must both be logged");
+            journalWindow.Close();
             form.Close();
         }
     }
