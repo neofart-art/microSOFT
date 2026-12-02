@@ -1,0 +1,67 @@
+name: Zimbra Mail Inspector
+on:
+  push:
+    branches: [codex/zimbra-mail-inspector]
+    paths:
+      - 'ZimbraMailInspector/**'
+      - '.github/workflows/zimbra-mail-inspector.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+
+jobs:
+  ssh-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ZimbraMailInspector
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.404
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: python -m pip install paramiko==4.0.0
+      - run: dotnet build Tests/Tests.csproj -c Release
+      - run: python Tests/ssh_fixture.py dotnet run --no-build -c Release --project Tests/Tests.csproj --
+  windows-x64:
+    needs: ssh-integration
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: ZimbraMailInspector
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.404
+      - run: dotnet run -c Release --project Tests/Tests.csproj
+      - run: dotnet publish App/App.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -o portable
+      - name: Check executable
+        shell: pwsh
+        run: |
+          $exe = Get-Item portable/ZimbraMailInspector.exe
+          if ($exe.Length -lt 10000000) { throw 'Self-contained executable is missing.' }
+          $process = Start-Process $exe.FullName -ArgumentList '--smoke' -PassThru
+          if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            throw 'The Windows window did not finish loading.'
+          }
+          if ($process.ExitCode -ne 0) { throw "Windows smoke test failed: $($process.ExitCode)" }
+          (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  ZimbraMailInspector.exe' |
+            Set-Content portable/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ZimbraMailInspector-win-x64
+          path: |
+            ZimbraMailInspector/portable/ZimbraMailInspector.exe
+            ZimbraMailInspector/portable/SHA256SUMS.txt
+          if-no-files-found: error

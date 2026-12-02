@@ -1,0 +1,143 @@
+using System.IO.Compression;
+using System.Text;
+using ZimbraInspector;
+
+static void Check(bool success, string label)
+{
+    if (!success) throw new Exception(label);
+    Console.WriteLine("PASS " + label);
+}
+static async Task Reject<T>(Func<Task> run, string label, string? message = null) where T : Exception
+{
+    try { await run(); }
+    catch (T e) when (message is null || e.Message.Contains(message, StringComparison.Ordinal))
+    { Check(true, label); return; }
+    throw new Exception(label);
+}
+
+const string postfix = """
+Dec 31 23:59:58 host postfix/qmgr[1]: AAA1: from=<source@example.invalid>
+Dec 31 23:59:59 host postfix/cleanup[1]: AAA1: message-id=<duplicate@example.invalid>
+Jan  1 00:00:01 host postfix/cleanup[1]: BBB1: message-id=<duplicate@example.invalid>
+Jan  1 00:00:02 host postfix/smtp[1]: AAA1: to=<local@example.invalid>, relay=localhost[127.0.0.1]:10024, status=sent (250 queued as BBB1)
+Jan  1 00:00:03 host postfix/qmgr[1]: AAA1: removed
+Jan  1 00:00:04 host postfix/lmtp[1]: BBB1: to=<local@example.invalid>, relay=host[192.0.2.1], status=deferred (451 timeout)
+Jan  1 00:00:05 host postfix/lmtp[1]: BBB1: to=<local@example.invalid>, relay=host[192.0.2.1], status=sent (250 ok)
+Jan  1 00:00:05 host postfix/smtp[1]: BBB1: to=<remote@example.invalid>, relay=mx[192.0.2.2]:25, status=sent (250 queued as REMOTE1)
+Jan  1 00:00:06 host postfix/smtp[1]: BBB1: to=<bad@example.invalid>, relay=mx[192.0.2.2]:25, status=deferred (451 timeout)
+Jan  1 00:00:07 host postfix/smtp[1]: BBB1: to=<bad@example.invalid>, relay=mx[192.0.2.2]:25, status=bounced (550 unknown recipient)
+Jan  1 00:00:08 host postfix/qmgr[1]: BBB1: removed
+Jan  1 00:00:09 host postfix/cleanup[1]: AAA1: message-id=<duplicate@example.invalid>
+Jan  1 00:00:10 host postfix/smtp[1]: AAA1: to=<discard@example.invalid>, relay=localhost[127.0.0.1], status=sent (250 2.7.0 Ok, discarded)
+Jan  1 00:00:11 host amavis[1]: (001-1) Blocked BANNED (archive.zip, file.exe), <source@example.invalid> -> <quarantine@example.invalid>, Queue-ID: CCC1, quarantine: q1
+Jan  1 00:00:12 host amavis[1]: (001-2) Blocked SPAM, <source@example.invalid> -> <cutoff@example.invalid>, Queue-ID: DDD1, Hits: 50
+Jan  1 00:00:13 host amavis[1]: (001-3) Passed SPAMMY, <source@example.invalid> -> <pass@example.invalid>, Queue-ID: EEE1, Hits: 7
+Jan  1 00:00:14 host postfix/smtp[1]: FFF1: to=<wait@example.invalid>, relay=none, status=deferred (connection refused)
+Jan  1 00:00:15 host postfix/smtp[1]: GGG1: to=<pending@example.invalid>, relay=localhost[127.0.0.1], status=sent (250 accepted)
+""";
+var start = new DateTimeOffset(2025, 12, 31, 23, 59, 58, TimeSpan.FromHours(3));
+var end = start.AddSeconds(5);
+var modified = new DateTime(2026, 1, 1, 20, 0, 0, DateTimeKind.Utc);
+var zone = TimeZoneInfo.CreateCustomTimeZone("Fixture", TimeSpan.FromHours(3), "Fixture", "Fixture");
+var query = new SearchOptions(start, end);
+var current = new RemoteLog("/var/log/zimbra.log", modified, 42);
+var rotated = new RemoteLog("/var/log/maillog.1.gz", modified, 42);
+var mailbox = new RemoteLog("/opt/zimbra/log/mailbox.log.1", modified, 42);
+var bad = new RemoteLog("/var/log/zimbra.log.2.gz", modified, 42);
+static byte[] Compress(byte[] data)
+{
+    using var output = new MemoryStream();
+    using (var zip = new GZipStream(output, CompressionMode.Compress, leaveOpen: true)) zip.Write(data);
+    return output.ToArray();
+}
+var data = Encoding.UTF8.GetBytes(postfix + "\n");
+var withNul = Encoding.UTF8.GetBytes(postfix.Replace("queue", "que\0ue") + "\n");
+var truncated = bad with { Path = "/var/log/zimbra.log.3.gz" };
+var byPath = new Dictionary<string, byte[]>
+{
+    [current.Path] = data,
+    [rotated.Path] = Compress(withNul),
+    [mailbox.Path] = [..Encoding.UTF8.GetBytes("2026-01-01 00:00:08,001 WARN imap FETCH cid=1 invalid message sequence number\n  at synthetic\n"), 255, 10],
+    [bad.Path] = [1, 2, 3, 4],
+    [truncated.Path] = Compress(data)[..^5]
+};
+Task<Stream> Open(RemoteLog f, CancellationToken _) => Task.FromResult<Stream>(new MemoryStream(byPath[f.Path]));
+var scan = await Logs.ScanAsync([current, rotated, mailbox, bad, truncated], Open, query, zone, [], _ => { }, default);
+Check(scan.Events[0].Time == start && scan.Events[2].Time.Year == 2026, "syslog year and zone across midnight");
+Check(scan.Events[0].Sources.Count == 2, "gzip, NUL and duplicate evidence");
+Check(scan.Warnings.Any(w => w.Contains("UTF-8")) && scan.Warnings.Any(w => w.Contains("повреждённый")), "corruption and encoding reported");
+Check(scan.Warnings.Any(w => w.Contains("Размер в gzip")), "truncated gzip trailer reported");
+var imap = scan.Events.Single(e => e.Component == "mailbox");
+Check(imap.Context.Contains("at synthetic") && Delivery.DescribeLog(imap).Contains("порядковый"), "IMAP neighbour and interpretation");
+DateTimeOffset? previous = null;
+var nginx = Logs.Parse("192.0.2.1 - - [01/Jan/2026:00:00:01 +0300] GET /", mailbox, zone, ref previous, _ => { });
+Check(nginx?.Time == start.AddSeconds(3), "nginx explicit offset");
+
+var trace = Delivery.Trace(scan, query).Single();
+Check(trace.Events.Any(e => e.Queue == "BBB1"), "queue ID transition and extended search");
+Check(trace.Outcomes.Any(o => o.Status == "Доставлено локально"), "final LMTP");
+Check(trace.Outcomes.Any(o => o.Status == "Передано следующему серверу"), "external SMTP acceptance");
+Check(trace.Outcomes.Any(o => o.Status == "Отклонено" && o.Evidence!.Raw.Contains("unknown recipient")), "deferred then bounce");
+var all = query with { End = end.AddMinutes(1) };
+var queued = "FFF1* 42 Thu Jan 1 00:00:14 envelope@example.invalid\n(connection refused)\n wait@example.invalid\n\n";
+var timelines = Delivery.Trace(scan, all, queued);
+Check(Delivery.Trace(scan, all with { MessageId = "duplicate@example.invalid" }).Count == 2, "repeat queue ID and Message-ID");
+Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Recipient.StartsWith("discard") && o.Status == "Отброшено фильтром"), "250 discarded");
+Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Status == "В карантине" && o.Explanation.Contains("запрещённое")), "BANNED zip and quarantine");
+Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Recipient.StartsWith("cutoff") && o.Status == "Отброшено фильтром"), "spam cutoff");
+Check(timelines.SelectMany(e => e.Outcomes).Where(o => o.Recipient.StartsWith("pass") || o.Recipient.StartsWith("pending"))
+    .All(o => o.Status == "Принято, дальнейший результат неизвестен"), "spam pass and local filter SMTP are not terminal");
+Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Status == "В очереди"), "current queue and recipient evidence");
+Check(Delivery.Trace(scan, all).SelectMany(e => e.Outcomes).Any(o => o.Status == "Доставка откладывалась"), "historical deferred without current queue");
+var limited = await Logs.ScanAsync([current, rotated], Open, query, zone, ["Недоступный архив"], _ => { }, default, 550);
+Check(limited.NextFile > 0 && limited.Warnings.Count >= 2, "partial coverage and continuation");
+using var canceled = new CancellationTokenSource();
+canceled.Cancel();
+await Reject<OperationCanceledException>(() => Logs.ScanAsync([current], Open, query, zone, [], _ => { }, canceled.Token), "cancel log scan");
+
+await Reject<ArgumentException>(() => Task.FromResult(Transport.Address("bad;value@example.invalid")), "reject address metacharacters");
+await Reject<ArgumentException>(() => Task.FromResult(Transport.MessageId("bad|value@example.invalid")), "reject Message-ID metacharacters");
+await Reject<ArgumentException>(() => Task.FromResult(Transport.QueueId("../bad")), "reject queue path");
+var quotedSubject = Mail.Query("", "тема ' \" ; |", "");
+Check(quotedSubject.Contains("\\\"") && quotedSubject.StartsWith("in:anywhere subject:\""), "subject query escaping");
+var mail = Mail.Parse(Encoding.ASCII.GetBytes("From: a@example.invalid\r\nTo: b@example.invalid\r\nSubject: =?windows-1251?B?z/Do4uXy?=\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n<img src=3D\"https://example.invalid/a\"><script>alert(1)</script>"));
+var rendered = Mail.Show(mail);
+Check(rendered.Contains("Привет") && rendered.Contains("<script>") && rendered.Contains("исходный текст HTML"), "MIME charset and inert HTML presentation");
+Check(Mail.Anonymize("a@example.invalid 192.0.2.1 a@example.invalid") == "email-1 ip-2 email-1", "consistent export redaction");
+
+if (args is ["ssh", var keyPath, var portText])
+{
+    var profile = new Profile("fixture", "127.0.0.1", int.Parse(portText), "fixture", keyPath, "fixture", "UTC");
+    await Reject<ArgumentException>(() => Task.FromResult(new Transport(profile, "incorrect", (_, _) => true)),
+        "SSH encrypted key wrong password");
+    var pin = "";
+    using (var client = new Transport(profile, "fixture-passphrase",
+        (algorithm, fingerprint) =>
+        {
+            Check(algorithm.Length > 0 && fingerprint.StartsWith("SHA256:"), "SSH first-use fingerprint");
+            pin = fingerprint;
+            return true;
+        }))
+    {
+        var access = await client.ConnectAsync(_ => { }, default);
+        Check(access.Host == "fixture" && access.Mailbox && access.Directory && access.Queue, "SSH capabilities");
+        var (logs, _) = await client.LogsAsync(Transport.DefaultPatterns, default);
+        Check(logs.Count == 1, "SFTP excludes unrelated files and symlinks");
+        using var remote = await client.OpenLogAsync(logs[0], default);
+        Check(new StreamReader(remote).ReadToEnd().Contains("postfix"), "SFTP read");
+        var items = await client.SearchMailboxAsync("mail@example.invalid", quotedSubject, 0, default);
+        Check(items is [{ Id: 41 }], "SSH quoted mailbox search arguments");
+        Check((await client.MessageFolderAsync("mail@example.invalid", 41, default)) == "/Inbox", "SOAP read=0 and current folder");
+        Check(Mail.Parse(await client.MessageAsync("mail@example.invalid", 41, default)).Subject == "Fixture", "SSH EML");
+        await Reject<IOException>(() => client.AccountAsync("denied@example.invalid", default), "SSH sudo denied", "Sudo");
+        await Reject<IOException>(() => client.AccountAsync("missing@example.invalid", default), "SSH missing command", "отсутствует");
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+        await Reject<OperationCanceledException>(() => client.AccountAsync("slow@example.invalid", cancel.Token), "SSH command cancellation");
+        await Reject<Renci.SshNet.Common.SshConnectionException>(() => client.AccountAsync("drop@example.invalid", default), "SSH transport drop");
+    }
+    using var verified = new Transport(profile with { Fingerprint = pin }, "fixture-passphrase",
+        (_, _) => throw new Exception("Already pinned."), "fixture-sudo");
+    Check((await verified.ConnectAsync(_ => { }, default)).Mailbox, "SSH reconnect with pin and sudo password on stdin");
+    using var mismatch = new Transport(profile with { Fingerprint = "SHA256:wrong" }, "fixture-passphrase", (_, _) => true);
+    await Reject<IOException>(() => mismatch.ConnectAsync(_ => { }, default), "SSH host-key mismatch", "SSH-сервера");
+}

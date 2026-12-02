@@ -1,0 +1,165 @@
+"""Loopback-only SSH/SFTP fixture. Remote commands are matched, never executed."""
+import pathlib
+import shlex
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+import paramiko
+
+
+class LogHandle(paramiko.SFTPHandle):
+    def read(self, offset, length):
+        data = b"Jan  1 00:00:00 fixture postfix/qmgr[1]: FIX1: from=<test@example.invalid>\n"
+        return data[offset:offset + length]
+
+
+class Logs(paramiko.SFTPServerInterface):
+    def list_folder(self, path):
+        if path != "/var/log":
+            return paramiko.SFTP_PERMISSION_DENIED
+        files = []
+        for name, mode in (("zimbra.log", stat.S_IFREG), ("maillog.1", stat.S_IFLNK),
+                           ("unrelated", stat.S_IFREG)):
+            entry = paramiko.SFTPAttributes()
+            entry.filename = name
+            entry.st_mode = mode | 0o400
+            entry.st_mtime = 1767225600
+            entry.st_size = 75
+            files.append(entry)
+        return files
+
+    def open(self, path, flags, attr):
+        if path != "/var/log/zimbra.log" or flags != 0:
+            return paramiko.SFTP_PERMISSION_DENIED
+        return LogHandle(flags)
+
+
+class Fixture(paramiko.ServerInterface):
+    def __init__(self, client_key, transport):
+        self.client_key = client_key
+        self.transport = transport
+
+    def get_allowed_auths(self, username):
+        return "publickey"
+
+    def check_auth_publickey(self, username, key):
+        if username == "fixture" and key == self.client_key:
+            return paramiko.AUTH_SUCCESSFUL
+        return paramiko.AUTH_FAILED
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED if kind == "session" else paramiko.OPEN_FAILED_ADMINISTRATIVELY_PROHIBITED
+
+    def check_channel_exec_request(self, channel, command):
+        threading.Thread(target=self.respond, args=(channel, command), daemon=True).start()
+        return True
+
+    def respond(self, channel, command):
+        try:
+            self.send_response(channel, command)
+        except (EOFError, OSError):
+            pass
+        finally:
+            channel.close()
+
+    def send_response(self, channel, command):
+        args = shlex.split(command.decode("utf-8"))
+        assert args[:4] == ["/usr/bin/timeout", "-k", "2s", "25s"]
+        args = args[4:]
+        if args[:2] == ["/usr/bin/sudo", "-S"]:
+            assert args[2:7] == ["-p", "", "-u", "zimbra", "--"]
+            channel.settimeout(3)
+            assert channel.makefile("rb").readline() == b"fixture-sudo\n"
+            args = args[7:]
+        elif args[:2] == ["/usr/bin/sudo", "-n"]:
+            assert args[2:5] == ["-u", "zimbra", "--"]
+            args = args[5:]
+        status, stdout, stderr = 0, "", ""
+        if args == ["hostname", "-f"]:
+            stdout = "fixture\n"
+        elif args == ["uname", "-sr"]:
+            stdout = "Linux fixture\n"
+        elif args == ["/opt/zimbra/bin/zmmailbox", "help"]:
+            stdout = "fixture commands\n"
+        elif args == ["/opt/zimbra/bin/zmprov", "-l", "gd", "example.invalid"]:
+            status, stderr = 1, "account.NO_SUCH_DOMAIN"
+        elif args == ["/opt/zimbra/common/sbin/postqueue", "-p"]:
+            stdout = "Mail queue is empty\n"
+        elif args[:3] == ["/opt/zimbra/bin/zmprov", "-l", "ga"]:
+            case = args[3].split("@")[0]
+            if case == "denied":
+                status, stderr = 1, "sudo: permission denied"
+            elif case == "missing":
+                status, stderr = 127, "command not found"
+            elif case == "slow":
+                time.sleep(2)
+            elif case == "drop":
+                self.transport.close()
+                return
+            else:
+                status = 1
+        elif args[:5] == ["/opt/zimbra/bin/zmmailbox", "-z", "-m", "mail@example.invalid", "search"]:
+            assert args[5:] == ["-t", "message", "-l", "25", "in:anywhere subject:\"тема ' \\\" ; |\"" ]
+            stdout = "num: 1, more: false\n\n1. 41 mess Example Fixture 01/01/26 00:00\n"
+        elif args == ["/opt/zimbra/bin/zmsoap", "-z", "-m", "mail@example.invalid",
+                       "GetMsgRequest/m", "@id=41", "@read=0", "@max=1"]:
+            stdout = '<GetMsgResponse xmlns="urn:zimbraMail"><m id="41" l="2"/></GetMsgResponse>'
+        elif args == ["/opt/zimbra/bin/zmmailbox", "-z", "-m", "mail@example.invalid", "getAllFolders"]:
+            stdout = " 2 mess 0 1 /Inbox\n"
+        elif args == ["/opt/zimbra/bin/zmmailbox", "-z", "-m", "mail@example.invalid",
+                       "getRestURL", "/?id=41&fmt=eml"]:
+            stdout = "From: test@example.invalid\r\nSubject: Fixture\r\n\r\nTest\r\n"
+        else:
+            status = 127
+        if stdout:
+            channel.sendall(stdout.encode())
+        if stderr:
+            channel.sendall_stderr(stderr.encode())
+        channel.send_exit_status(status)
+
+
+def serve(listener, host_key, client_key):
+    def session(connection):
+        with paramiko.Transport(connection) as transport:
+            transport.add_server_key(host_key)
+            transport.set_subsystem_handler("sftp", paramiko.SFTPServer, Logs)
+            try:
+                transport.start_server(server=Fixture(client_key, transport))
+                channels = []
+                while transport.is_active():
+                    channel = transport.accept(0.2)
+                    if channel is not None:
+                        channels.append(channel)
+                    channels = [ch for ch in channels if not ch.closed]
+            except (OSError, EOFError, paramiko.SSHException):
+                pass
+
+    while True:
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            return
+        threading.Thread(target=session, args=(connection,), daemon=True).start()
+
+
+def main():
+    with tempfile.TemporaryDirectory() as directory, socket.socket() as listener:
+        path = pathlib.Path(directory) / "key"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "fixture-passphrase",
+                        "-f", str(path)], check=True)
+        client_key = paramiko.Ed25519Key.from_private_key_file(str(path), password="fixture-passphrase")
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        host_key = paramiko.RSAKey.generate(2048)
+        threading.Thread(target=serve, args=(listener, host_key, client_key), daemon=True).start()
+        subprocess.run([*sys.argv[1:], "ssh", str(path), str(listener.getsockname()[1])],
+                       check=True, timeout=100)
+
+
+if __name__ == "__main__":
+    main()
