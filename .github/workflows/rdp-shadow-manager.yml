@@ -20,6 +20,9 @@ jobs:
       - name: Test and publish self-contained portable x64
         shell: pwsh
         run: ./RdpShadowManager/build-portable.ps1
+      - name: Verify native Credential Manager across disposable local users
+        shell: powershell
+        run: ./RdpShadowManager/Tests/OutlookCredentials.Windows.ps1 -IsolatedRunner
       - name: Smoke test packaged WTS worker
         shell: pwsh
         run: |

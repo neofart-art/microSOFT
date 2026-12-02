@@ -78,7 +78,7 @@ internal sealed partial class MainForm
     private async Task ClearOutlookCredentials()
     {
         if (busy || credentialResultUnknown || Selected is not { CanConnect: true } selected) return;
-        busy = true;
+        busy = servicing = true;
         host.Enabled = grid.Enabled = refresh.Enabled = consent.Enabled = noConsent.Enabled = timeout.Enabled = elevate.Enabled = false;
         UpdateConnect();
         bool sent = false;
@@ -140,7 +140,7 @@ internal sealed partial class MainForm
         }
         finally
         {
-            busy = false;
+            busy = servicing = false;
             host.Enabled = grid.Enabled = refresh.Enabled = consent.Enabled = noConsent.Enabled = timeout.Enabled = true;
             elevate.Enabled = !isElevated;
             UpdateConnect();

@@ -192,7 +192,7 @@ public static class OutlookCredentialsNative
         catch { if (chosen != IntPtr.Zero) CloseHandle(chosen); throw; }
     }
 
-    static Entry[] Read()
+    internal static Entry[] Read()
     {
         IntPtr buffer;
         int count;
