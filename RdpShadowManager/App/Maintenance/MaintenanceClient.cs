@@ -19,6 +19,8 @@ internal sealed class MaintenanceResult
     public string? CredentialLogon { get; set; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CredentialEntry[]? CredentialEntries { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CredentialDiagnostic[]? CredentialDiagnostics { get; set; }
     public SystemInfoData? SystemInfo { get; set; }
     public string OutlookDetectionError { get; set; } = "";
     public bool Completed { get; set; }
@@ -71,7 +73,7 @@ internal static class MaintenanceClient
         RedirectStandardOutput = true, RedirectStandardError = true,
         StandardOutputEncoding = Encoding.UTF8, StandardErrorEncoding = Encoding.UTF8
     };
-    public static async Task<(MaintenanceResult Result, int ExitCode, string StandardError)> Run(MaintenanceRequest request, CancellationToken cancellation = default)
+    public static async Task<(MaintenanceResult Result, int ExitCode, string StandardError)> Run(MaintenanceRequest request, CancellationToken cancellation = default, Action<string>? launchProgress = null, Action? requestDispatched = null)
     {
         Connection.ValidateHost(request.Computer);
         using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("RdpShadowManager.Maintenance.RemoteMaintenance.ps1")
@@ -92,6 +94,7 @@ internal static class MaintenanceClient
         var wrapper = $$"""
             $ErrorActionPreference='Stop'
             [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false)
+            $r=$null
             try {
                 $json=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{{input}}'))
                 $r=$json | ConvertFrom-Json
@@ -103,7 +106,15 @@ internal static class MaintenanceClient
                 [Console]::Out.Write($data)
                 exit ([int]$parsed.Code)
             } catch {
-                $failure=@{ Code=1; Message=$_.Exception.Message; Errors=@($_.ToString()); Failed=1 }
+                if ($null -ne $r -and $r.Action -in @('CredentialsInspect','CredentialsDelete')) {
+                    $details=@(for ($ex=$_.Exception; $null -ne $ex; $ex=$ex.InnerException) {
+                        $nativeCode=if ($ex -is [ComponentModel.Win32Exception]) { $ex.NativeErrorCode } elseif ($ex -is [System.Management.Automation.Remoting.PSRemotingTransportException]) { $ex.ErrorCode } else { $ex.HResult }
+                        @{ Stage='launch'; Code=$nativeCode; Detail=$ex.GetType().Name + ': ' + $ex.Message }
+                    })
+                    $failure=@{ Code=1; OperationId=$r.OperationId; CredentialDiagnostics=$details; Failed=1 }
+                } else {
+                    $failure=@{ Code=1; Message=$_.Exception.Message; Errors=@($_.ToString()); Failed=1 }
+                }
                 [Console]::Out.Write(($failure | ConvertTo-Json -Compress -Depth 5))
                 exit 1
             }
@@ -116,7 +127,9 @@ internal static class MaintenanceClient
         var bootstrap = "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))";
         foreach (var a in new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand", Convert.ToBase64String(Encoding.Unicode.GetBytes(bootstrap)) }) start.ArgumentList.Add(a);
         start.RedirectStandardInput = true;
+        launchProgress?.Invoke("Запуск скрытого Windows PowerShell для WinRM.");
         using var process = Process.Start(start) ?? throw new InvalidOperationException("Не удалось запустить транспорт WinRM.");
+        launchProgress?.Invoke($"Транспорт запущен, PID {process.Id}.");
         var outputTask = process.StandardOutput.ReadToEndAsync();
         var errorTask = process.StandardError.ReadToEndAsync();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -125,7 +138,9 @@ internal static class MaintenanceClient
         {
             await process.StandardInput.WriteLineAsync(wrapper.AsMemory(), deadline.Token);
             process.StandardInput.Close();
+            requestDispatched?.Invoke();
             await process.WaitForExitAsync(deadline.Token);
+            launchProgress?.Invoke($"Транспорт завершён, код {process.ExitCode}.");
             var output = await outputTask;
             var errors = await errorTask;
             var result = JsonSerializer.Deserialize<MaintenanceResult>(output.TrimStart('\uFEFF'))
@@ -136,6 +151,7 @@ internal static class MaintenanceClient
         catch (OperationCanceledException)
         {
             cancellation.ThrowIfCancellationRequested();
+            if (credentials) throw new TimeoutException("Тайм-аут WinRM. Ответ помощника не получен.");
             throw new TimeoutException($"Тайм-аут WinRM. Результат удалённой операции неизвестен; не считайте её успешной. ID: {request.OperationId}. Проверьте резервные копии на целевом ПК в %ProgramData%\\RdpShadowManager\\Backups. Удалённый помощник имеет собственный лимит времени и блокировку повторного запуска.");
         }
         finally

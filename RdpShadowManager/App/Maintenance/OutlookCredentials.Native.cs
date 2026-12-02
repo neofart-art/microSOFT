@@ -11,6 +11,12 @@ using System.Text;
 public static class OutlookCredentialsNative
 {
     [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+    [StructLayout(LayoutKind.Sequential)] struct Privilege
+    {
+        public uint Count;
+        public Luid Id;
+        public uint Attributes;
+    }
     [StructLayout(LayoutKind.Sequential)] struct UnicodeString { public ushort Length, MaximumLength; public IntPtr Buffer; }
     [StructLayout(LayoutKind.Sequential)] struct LogonData
     {
@@ -36,6 +42,24 @@ public static class OutlookCredentialsNative
         public string Stamp { get; set; }
     }
 
+    public sealed class Diagnostic
+    {
+        public string Stage { get; set; }
+        public string Detail { get; set; }
+        public int Code { get; set; }
+    }
+
+    static void Note(List<Diagnostic> diagnostics, string stage, string detail, int code = 0)
+    {
+        diagnostics.Add(new Diagnostic { Stage=stage, Detail=detail, Code=code });
+    }
+
+    static Win32Exception NativeError(string api)
+    {
+        int error=Marshal.GetLastWin32Error();
+        return new Win32Exception(error,api + ": " + new Win32Exception(error).Message);
+    }
+
     public sealed class Report
     {
         public string Logon { get; set; }
@@ -44,6 +68,7 @@ public static class OutlookCredentialsNative
         public int Failed { get; set; }
         public bool Unknown { get; set; }
         public bool Unavailable { get; set; }
+        public Diagnostic[] Diagnostics { get; set; }
     }
 
     [DllImport("wtsapi32.dll", EntryPoint="WTSQuerySessionInformationW", SetLastError=true)]
@@ -54,8 +79,8 @@ public static class OutlookCredentialsNative
     {
         IntPtr value;
         int length;
-        if (!WtsQuery(IntPtr.Zero,session,8,out value,out length)) throw new Win32Exception();
-        try { if (length < 4 || Marshal.ReadInt32(value) != 0) throw new InvalidOperationException(); }
+        if (!WtsQuery(IntPtr.Zero,session,8,out value,out length)) throw NativeError("WTSQuerySessionInformation");
+        try { if (length < 4 || Marshal.ReadInt32(value) != 0) throw new InvalidOperationException("Сеанс больше не активен."); }
         finally { WTSFreeMemory(value); }
     }
 
@@ -64,7 +89,8 @@ public static class OutlookCredentialsNative
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
     [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr token, int kind, IntPtr data, int length, out int used);
-    [DllImport("secur32.dll")] static extern uint LsaEnumerateLogonSessions(out uint count, out IntPtr list);
+    [DllImport("kernel32.dll", SetLastError=true)] static extern bool ProcessIdToSessionId(uint process, out uint session);
+    [DllImport("advapi32.dll")] static extern uint LsaNtStatusToWinError(uint status);
     [DllImport("secur32.dll")] static extern uint LsaGetLogonSessionData(ref Luid id, out IntPtr data);
     [DllImport("secur32.dll")] static extern uint LsaFreeReturnBuffer(IntPtr data);
     [DllImport("advapi32.dll", EntryPoint="CredEnumerateW", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CredEnumerate(string filter, uint flags, out int count, out IntPtr entries);
@@ -89,73 +115,120 @@ public static class OutlookCredentialsNative
         var buffer = Marshal.AllocHGlobal(length);
         try
         {
-            if (!GetTokenInformation(token, kind, buffer, length, out length)) throw new Win32Exception();
+            if (!GetTokenInformation(token, kind, buffer, length, out length)) throw NativeError("GetTokenInformation");
             return (T)Marshal.PtrToStructure(IntPtr.Add(buffer,offset),typeof(T));
         }
         finally { Marshal.FreeHGlobal(buffer); }
     }
 
-    static string Verify(IntPtr token, int session, string sid)
+    static Luid VerifyIdentity(IntPtr token, int session, string sid, List<Diagnostic> diagnostics)
     {
+        string actualSid;
         using (var identity = new WindowsIdentity(token))
-            if (identity.User == null || identity.User.Value != sid || identity.IsSystem
-                || TokenInfo<int>(token, 12, 0) != session) throw new InvalidOperationException();
+            actualSid = identity.User == null ? "" : identity.User.Value;
+        int actualSession = TokenInfo<int>(token, 12, 0);
+        Note(diagnostics,"identity","Фактический SID=" + actualSid + "; ID сеанса=" + actualSession);
+        if (actualSid != sid || actualSid == "S-1-5-18" || actualSession != session)
+            throw new InvalidOperationException("SID или ID фактического сеанса отличается от ожидаемого.");
         // TOKEN_STATISTICS starts with TokenId followed by AuthenticationId.
-        var id = TokenInfo<Luid>(token, 10, 8);
+        return TokenInfo<Luid>(token, 10, 8);
+    }
+
+    static void VerifyInteractive(Luid id, int session, string sid, List<Diagnostic> diagnostics)
+    {
+        // Query this logon while impersonating its owner. No access to other LSA sessions is required.
         IntPtr data;
-        if (LsaGetLogonSessionData(ref id, out data) != 0 || data == IntPtr.Zero)
-            throw new InvalidOperationException();
+        uint status=LsaGetLogonSessionData(ref id, out data);
+        if (status != 0)
+        {
+            int error=(int)LsaNtStatusToWinError(status);
+            throw new Win32Exception(error,"LsaGetLogonSessionData: " + new Win32Exception(error).Message);
+        }
+        if (data == IntPtr.Zero) throw new InvalidOperationException("LSA не вернула сведения о выбранном входе.");
         try
         {
             var logon = (LogonData)Marshal.PtrToStructure(data,typeof(LogonData));
+            Note(diagnostics,"identity","Тип входа LSA=" + logon.Type + "; ID сеанса LSA=" + logon.Session);
             if (logon.Session != session || logon.Sid == IntPtr.Zero
                 || new SecurityIdentifier(logon.Sid).Value != sid
-                || !IsInteractive(logon))
-                throw new InvalidOperationException();
-            return LogonKey(id);
+                || (logon.Type != 2 && logon.Type != 10 && logon.Type != 11 && logon.Type != 12))
+                throw new InvalidOperationException("LSA не подтвердила интерактивный вход выбранного пользователя.");
         }
         finally { LsaFreeReturnBuffer(data); }
     }
 
-    static bool IsInteractive(LogonData logon)
-    {
-        return logon.Type == 2 || logon.Type == 10 || logon.Type == 11 || logon.Type == 12;
-    }
-
     static string LogonKey(Luid id) { return id.High.ToString("X8") + id.Low.ToString("X8"); }
 
-    static void CheckUniqueLogon(int session, string sid, string expected)
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("advapi32.dll", EntryPoint="LookupPrivilegeValueW", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool LookupPrivilegeValue(string system, string name, out Luid luid);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool AdjustTokenPrivileges(IntPtr token, bool disable, ref Privilege state, int size,
+        out Privilege previous, out int returned);
+
+    static IntPtr OpenExplorerToken(int pid)
     {
-        uint count;
-        IntPtr list;
-        if (LsaEnumerateLogonSessions(out count,out list) != 0 || list == IntPtr.Zero)
-            throw new InvalidOperationException();
+        var process = OpenProcess(0x1000,false,pid);
+        if (process == IntPtr.Zero) throw NativeError("OpenProcess (Explorer)");
         try
         {
-            int matches = 0;
-            for (int i=0;i<count;i++)
-            {
-                var id = (Luid)Marshal.PtrToStructure(IntPtr.Add(list,i*8),typeof(Luid));
-                IntPtr data;
-                uint status = LsaGetLogonSessionData(ref id,out data);
-                if (status == 0xC000005F) continue; // A logon ended after enumeration.
-                if (status != 0 || data == IntPtr.Zero) throw new InvalidOperationException();
-                try
-                {
-                    var logon = (LogonData)Marshal.PtrToStructure(data,typeof(LogonData));
-                    if (logon.Session != session || !IsInteractive(logon) || logon.Sid == IntPtr.Zero
-                        || new SecurityIdentifier(logon.Sid).Value != sid) continue;
-                    if (LogonKey(id) != expected) throw new InvalidOperationException();
-                    matches++;
-                }
-                finally { LsaFreeReturnBuffer(data); }
-            }
-            if (matches != 1) throw new InvalidOperationException();
+            var path = new StringBuilder(32768);
+            int size = path.Capacity;
+            if (!QueryFullProcessImageName(process,0,path,ref size)) throw NativeError("QueryFullProcessImageName");
+            if (!string.Equals(path.ToString(), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"), StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Не подтверждён путь штатного Explorer.");
+            IntPtr token;
+            if (!OpenProcessToken(process,0xE,out token)) throw NativeError("OpenProcessToken (Explorer)");
+            return token;
         }
-        finally { LsaFreeReturnBuffer(list); }
+        finally { CloseHandle(process); }
     }
 
-    static IntPtr OpenShell(int session, string sid, out string logon)
+    static IntPtr OpenExplorerTokenWithExistingPrivilege(int pid, List<Diagnostic> diagnostics)
+    {
+        try { return OpenExplorerToken(pid); }
+        catch (Win32Exception error)
+        {
+            if (error.NativeErrorCode != 5) throw;
+            Note(diagnostics,"context",error.Message,error.NativeErrorCode);
+        }
+
+        // WinRM has already established remote administrator access. Enable only
+        // an existing privilege for this one Explorer handle, then restore it.
+        IntPtr administrator;
+        if (!OpenProcessToken(GetCurrentProcess(),0x28,out administrator)) throw NativeError("OpenProcessToken (WinRM)");
+        try
+        {
+            Luid id;
+            if (!LookupPrivilegeValue(null,"SeDebugPrivilege",out id)) throw NativeError("LookupPrivilegeValue");
+            var requested = new Privilege { Count=1, Id=id, Attributes=2 };
+            int size=Marshal.SizeOf(typeof(Privilege)), returned;
+            Privilege previous;
+            if (!AdjustTokenPrivileges(administrator,false,ref requested,size,out previous,out returned))
+                throw NativeError("AdjustTokenPrivileges");
+            if (Marshal.GetLastWin32Error() == 1300) throw NativeError("SeDebugPrivilege недоступна");
+            IntPtr acquired=IntPtr.Zero;
+            try
+            {
+                acquired=OpenExplorerToken(pid);
+                Note(diagnostics,"context","Разрешение на чтение токена Explorer подтверждено.");
+            }
+            finally
+            {
+                Privilege ignored;
+                if (previous.Count!=0
+                    && !AdjustTokenPrivileges(administrator,false,ref previous,size,out ignored,out returned))
+                {
+                    if (acquired!=IntPtr.Zero) CloseHandle(acquired);
+                    throw NativeError("Восстановление привилегий WinRM");
+                }
+            }
+            return acquired;
+        }
+        finally { CloseHandle(administrator); }
+    }
+
+    static IntPtr OpenShell(int session, string sid, out string logon, List<Diagnostic> diagnostics)
     {
         IntPtr chosen = IntPtr.Zero;
         logon = null;
@@ -164,29 +237,24 @@ public static class OutlookCredentialsNative
             foreach (var shell in Process.GetProcessesByName("explorer"))
             using (shell)
             {
-                if (shell.SessionId != session) continue;
-                var process = OpenProcess(0x1000,false,shell.Id);
-                if (process == IntPtr.Zero) throw new Win32Exception();
-                IntPtr token = IntPtr.Zero;
+                uint candidateSession;
+                if (!ProcessIdToSessionId((uint)shell.Id,out candidateSession))
+                {
+                    if (Marshal.GetLastWin32Error() == 87) continue; // Process exited.
+                    throw NativeError("ProcessIdToSessionId");
+                }
+                if (candidateSession != session) continue;
+                IntPtr token=OpenExplorerTokenWithExistingPrivilege(shell.Id,diagnostics);
                 try
                 {
-                    var path = new StringBuilder(32768);
-                    int size = path.Capacity;
-                    if (!QueryFullProcessImageName(process,0,path,ref size)
-                        || !string.Equals(path.ToString(), Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),"explorer.exe"), StringComparison.OrdinalIgnoreCase))
-                        throw new InvalidOperationException();
-                    if (!OpenProcessToken(process,0xE,out token)) throw new Win32Exception(); // QUERY | DUPLICATE | IMPERSONATE
-                    var current = Verify(token,session,sid);
-                    if (chosen != IntPtr.Zero && current != logon) throw new InvalidOperationException();
+                    var current = LogonKey(VerifyIdentity(token,session,sid,diagnostics));
+                    if (chosen != IntPtr.Zero && current != logon)
+                        throw new InvalidOperationException("Найдено несколько интерактивных входов Explorer в выбранном сеансе.");
                     if (chosen == IntPtr.Zero) { chosen=token; token=IntPtr.Zero; logon=current; }
                 }
-                finally
-                {
-                    if (token != IntPtr.Zero) CloseHandle(token);
-                    CloseHandle(process);
-                }
+                finally { if (token != IntPtr.Zero) CloseHandle(token); }
             }
-            if (chosen == IntPtr.Zero) throw new InvalidOperationException();
+            if (chosen == IntPtr.Zero) throw new InvalidOperationException("В выбранном сеансе нет доступного штатного Explorer.");
             return chosen;
         }
         catch { if (chosen != IntPtr.Zero) CloseHandle(chosen); throw; }
@@ -200,7 +268,7 @@ public static class OutlookCredentialsNative
         {
             int error=Marshal.GetLastWin32Error();
             if (error == 1168) return new Entry[0];
-            throw new Win32Exception(error);
+            throw new Win32Exception(error,"CredEnumerate: " + new Win32Exception(error).Message);
         }
         try
         {
@@ -221,17 +289,22 @@ public static class OutlookCredentialsNative
         return a.Type==b.Type && string.Equals(a.Name,b.Name,StringComparison.OrdinalIgnoreCase);
     }
 
-    internal static int DeleteSelected(Entry[] selected, Func<Entry[]> read, Func<Entry,bool> delete)
+    internal static int DeleteSelected(Entry[] selected, Func<Entry[]> read, Func<Entry,bool> delete, Action<string> stage = null)
     {
         if (selected.Any(a => !Matches(a.Name,a.Type) || selected.Count(b => SameTarget(a,b)) != 1))
             throw new InvalidOperationException();
         var deleted = new List<Entry>();
         foreach (var entry in selected)
         {
+            if (stage != null) stage("enumerate");
             var current=read().SingleOrDefault(e => SameTarget(e,entry));
             if (current == null || current.Stamp != entry.Stamp) continue;
-            if (delete(current) && !read().Any(e => SameTarget(e,entry))) deleted.Add(entry);
+            if (stage != null) stage("delete");
+            if (!delete(current)) continue;
+            if (stage != null) stage("verify");
+            if (!read().Any(e => SameTarget(e,entry))) deleted.Add(entry);
         }
+        if (stage != null) stage("verify");
         var remaining = read();
         return deleted.Count(entry => !remaining.Any(e => SameTarget(e,entry)));
     }
@@ -239,37 +312,72 @@ public static class OutlookCredentialsNative
     public static Report Run(int session, string sid, string expectedLogon, Entry[] selected, Action verifySession)
     {
         string logon;
+        string stage = "context";
         IntPtr token = IntPtr.Zero;
         bool mutation = false;
+        var diagnostics = new List<Diagnostic>();
+        var report = new Report { Entries=new Entry[0] };
         try
         {
-            token = OpenShell(session,sid,out logon);
+            Note(diagnostics,stage,"Поиск токена штатного Explorer выбранного сеанса.");
+            token = OpenShell(session,sid,out logon,diagnostics);
+            report.Logon=logon;
+            stage = "identity";
             if (selected != null && (string.IsNullOrEmpty(expectedLogon) || expectedLogon != logon
                 || selected.Length == 0 || selected.Any(e => !Matches(e.Name,e.Type))))
-                throw new InvalidOperationException();
-            CheckUniqueLogon(session,sid,logon);
+                throw new InvalidOperationException("Интерактивный вход или утверждённый выбор изменился.");
             verifySession();
+            stage = "context";
             using (WindowsIdentity.Impersonate(token))
             {
+                Note(diagnostics,stage,"Поток вошёл в выбранный пользовательский контекст.");
+                stage = "identity";
                 using (var effective=WindowsIdentity.GetCurrent(true))
-                    if (effective == null || Verify(effective.Token,session,sid) != logon)
-                        throw new InvalidOperationException();
-                CheckActive(session);
-                var report = new Report { Logon=logon, Entries=Read() };
-                if (selected == null) return report;
-                report.Entries=new Entry[0];
-                report.Deleted=DeleteSelected(selected, Read, entry =>
                 {
-                    CheckActive(session);
-                    mutation = true;
-                    return CredDelete(entry.Name,entry.Type,0);
-                });
+                    if (effective == null) throw new InvalidOperationException("У потока нет пользовательского контекста.");
+                    var id=VerifyIdentity(effective.Token,session,sid,diagnostics);
+                    if (LogonKey(id) != logon) throw new InvalidOperationException("Изменился идентификатор интерактивного входа.");
+                    VerifyInteractive(id,session,sid,diagnostics);
+                }
                 CheckActive(session);
-                report.Failed=selected.Length-report.Deleted;
-                return report;
+                stage = "enumerate";
+                Note(diagnostics,stage,"Чтение метаданных Windows Credential Manager.");
+                if (selected == null)
+                {
+                    report.Entries=Read();
+                    Note(diagnostics,stage,"Подходящих записей: " + report.Entries.Length);
+                }
+                else
+                {
+                    Note(diagnostics,"delete","Утверждено записей: " + selected.Length);
+                    report.Deleted=DeleteSelected(selected, Read, entry =>
+                    {
+                        CheckActive(session);
+                        mutation = true;
+                        if (CredDelete(entry.Name,entry.Type,0)) return true;
+                        var error=NativeError("CredDelete");
+                        Note(diagnostics,"delete",error.Message,error.NativeErrorCode);
+                        return false;
+                    }, next => stage=next);
+                    CheckActive(session);
+                    report.Failed=selected.Length-report.Deleted;
+                    Note(diagnostics,"verify","Отсутствие подтверждено: " + report.Deleted + "; отказов: " + report.Failed);
+                }
             }
         }
-        catch { return new Report { Logon=expectedLogon, Entries=new Entry[0], Unknown=mutation, Unavailable=!mutation }; }
+        catch (Exception exception)
+        {
+            report.Unknown=mutation;
+            report.Unavailable=!mutation;
+            for (Exception error=exception; error!=null; error=error.InnerException)
+            {
+                var win32=error as Win32Exception;
+                Note(diagnostics,stage,error.GetType().Name + ": " + error.Message,
+                    win32 == null ? error.HResult : win32.NativeErrorCode);
+            }
+        }
         finally { if (token != IntPtr.Zero) CloseHandle(token); }
+        report.Diagnostics=diagnostics.ToArray();
+        return report;
     }
 }

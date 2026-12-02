@@ -255,9 +255,23 @@ function Get-ComputerInformation {
         return
 
 }
+$credentialAction=$false
+$credentialStage='launch'
+function Add-CredentialError($record) {
+    for ($ex=$record.Exception; $null -ne $ex; $ex=$ex.InnerException) {
+        $code=if ($ex -is [ComponentModel.Win32Exception]) { $ex.NativeErrorCode } else { $ex.HResult }
+        $result.CredentialDiagnostics+=@{Stage=$credentialStage;Detail=$ex.GetType().Name + ': ' + $ex.Message;Code=$code}
+    }
+}
 try {
-    Assert-RemotingContext
     $r = $RequestJson | ConvertFrom-Json
+    $credentialAction=$r.Action -in @('CredentialsInspect','CredentialsDelete')
+    if ($credentialAction) {
+        $result.OperationId=[string]$r.OperationId
+        $result.CredentialDiagnostics=@(@{Stage='launch';Detail='Удалённый помощник запущен.';Code=0})
+    }
+    Assert-RemotingContext
+    $credentialStage='target'
     $allowed = @('Action','Computer','LocalMachineId','SessionId','User','Domain','Sid','MachineId','Versions','CloseOutlook','BackupId','OperationId','ClientIPv4','CredentialLogon','CredentialSelection')
     foreach ($p in $r.PSObject.Properties.Name) { if ($p -notin $allowed) { throw "Неизвестный параметр: $p" } }
     $policy=Get-RequestPolicy ([string]$r.Action)
@@ -339,11 +353,15 @@ public static class RsmNative {
         $result.User="$domain\$user"; $result.Sid=$sid; $result.SessionId=[int]$r.SessionId
     }
     Assert-Target
+    if ($credentialAction) {
+        $result.CredentialDiagnostics+=@{Stage='target';Detail=("Компьютер={0}; пользователь={1}; SID={2}; ID сеанса={3}" -f $result.Computer,$result.User,$result.Sid,$result.SessionId);Code=0}
+    }
     $lock=[Threading.Mutex]::new($false,'Global\RdpShadowManager-Maintenance')
     try { $held=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
     if (-not $held) { throw 'На этом компьютере уже выполняется обслуживание. Дождитесь его завершения.' }
     if ($r.Action -in @('CredentialsInspect','CredentialsDelete')) {
         $invoking=$false
+        $credentialStage='context'
         try {
             if (-not ('OutlookCredentialsNative' -as [type])) {
                 $native = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__RSM_CREDENTIAL_NATIVE__'))
@@ -362,6 +380,7 @@ public static class RsmNative {
             $check=[Action]{ Assert-Target }
             $invoking=$true
             $report=[OutlookCredentialsNative]::Run([int]$r.SessionId,[string]$result.Sid,$logon,$selection,$check)
+            $result.CredentialDiagnostics+=@($report.Diagnostics)
             $result.CredentialLogon=$report.Logon
             $result.CredentialEntries=@($report.Entries)
             $result.Success=$report.Deleted
@@ -371,6 +390,7 @@ public static class RsmNative {
             $result.Completed=(-not $report.Unknown)
             if ($report.Unavailable) { $result.Message='Хранилище выбранного пользователя недоступно или контекст изменился.' }
         } catch {
+            Add-CredentialError $_
             $result.Completed=($r.Action -eq 'CredentialsInspect' -or -not $invoking)
             $result.Message='Хранилище выбранного пользователя недоступно или операция прервана.'
             # A deletion might already have occurred if the verification read failed.
@@ -637,6 +657,7 @@ public static class RsmNative {
         }
     }
 } catch {
+    if ($credentialAction) { Add-CredentialError $_ }
     $result.Errors+=$_.Exception.Message; $result.Failed++
     $result.Message=$_.Exception.Message
     if ($result.Code -ne 3) { $result.Code=1 }

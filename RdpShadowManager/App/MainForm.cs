@@ -16,8 +16,6 @@ internal sealed partial class MainForm : Form
     private readonly DataGridView grid = new() { Dock = DockStyle.Fill, ReadOnly = true, MultiSelect = false, SelectionMode = DataGridViewSelectionMode.FullRowSelect, AutoGenerateColumns = false, AllowUserToAddRows = false, AllowUserToDeleteRows = false, RowHeadersVisible = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill };
     private readonly Label status = new() { Text = "Введите компьютер и получите сеансы.", AutoSize = true, Dock = DockStyle.Fill };
     private readonly ProgressBar progress = new() { Style = ProgressBarStyle.Marquee, Visible = false, Width = 120 };
-    private readonly TextBox log = new() { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both, WordWrap = false, Dock = DockStyle.Fill };
-    private readonly Panel diagnostics = new() { Dock = DockStyle.Fill, Visible = false };
     private readonly NumericUpDown timeout = new() { Minimum = 3, Maximum = 120, Value = 15, Width = 60 };
     private CancellationTokenSource? request;
     private Task? operation;
@@ -36,9 +34,9 @@ internal sealed partial class MainForm : Form
             Icon = new Icon(iconStream, 256, 256);
         ShowIcon = true; ShowInTaskbar = true;
         ClientSize = new(1440, 1000); MinimumSize = new(1280, 800);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 10, Padding = new(12), Margin = Padding.Empty };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new(12), Margin = Padding.Empty };
         layout.RowStyles.Add(new(SizeType.AutoSize)); layout.RowStyles.Add(new(SizeType.Percent, 100));
-        for (int i=2;i<10;i++) layout.RowStyles.Add(new(SizeType.AutoSize));
+        for (int i=2;i<9;i++) layout.RowStyles.Add(new(SizeType.AutoSize));
         var shell = new SplitContainer { Dock = DockStyle.Fill, Size = ClientSize, SplitterWidth = 8,
             Panel1MinSize = 500, Panel2MinSize = 380, SplitterDistance = 920 };
         Controls.Add(shell); shell.Panel1.Controls.Add(layout);
@@ -73,13 +71,9 @@ internal sealed partial class MainForm : Form
         serviceLayout.Controls.Add(Row(repair, target), 0, 0); serviceLayout.Controls.Add(serviceNotice, 0, 1);
         maintenance.Controls.Add(serviceLayout);
         layout.Controls.Add(maintenance,0,5); layout.Controls.Add(BuildOutlookCredentials(),0,6); layout.Controls.Add(status,0,7);
-        var toggle = new CheckBox { Text = "Диагностика", AutoSize = true };
-        layout.Controls.Add(toggle,0,8);
-        diagnostics.Height = 150;
-        var copy = new Button { Text = "Копировать", AutoSize = true, Dock = DockStyle.Bottom };
-        diagnostics.Controls.Add(log); diagnostics.Controls.Add(copy); layout.Controls.Add(diagnostics,0,9);
-        toggle.CheckedChanged += (_,_) => { diagnostics.Visible = toggle.Checked; layout.RowStyles[9].SizeType = SizeType.Absolute; layout.RowStyles[9].Height = toggle.Checked ? 150 : 0; };
-        copy.Click += (_,_) => { try { if (log.TextLength > 0) Clipboard.SetText(log.Text); } catch (Exception ex) { Failure("Копирование", host.Text, ex); } };
+        var openDiagnostics = new Button { Text = "Открыть диагностику", AutoSize = true };
+        layout.Controls.Add(openDiagnostics,0,8);
+        openDiagnostics.Click += (_,_) => OpenDiagnostics();
         host.TextChanged += (_,_) => { if (updatingHistory) return; revision++; ClearComputerInfo(); ClearServiceNotice(); request?.Cancel(); grid.DataSource = null; UpdateConnect(); status.Text = "Компьютер изменён. Получите сеансы заново."; };
         grid.SelectionChanged += (_,_) =>
         {
@@ -137,8 +131,6 @@ internal sealed partial class MainForm : Form
         repair.Enabled = !busy && !serviceUncertain && Selected?.CanConnect == true;
         target.Text = Selected is {} selected ? $"Компьютер: {host.Text}   Пользователь: {selected.Domain}\\{selected.User}   ID сеанса: {selected.Id}\nSID будет проверен через WinRM перед подтверждением." : "Цель: выберите активный сеанс.";
     }
-    private void Trace(string operationName, string computer, string detail, int code = 0) =>
-        log.AppendText($"{DateTimeOffset.Now:O} | {operationName} | {computer} | код={code} | {detail}{Environment.NewLine}");
     private void Failure(string op, string computer, Exception ex)
     {
         var code = ex is Win32Exception w ? w.NativeErrorCode : ex.HResult;

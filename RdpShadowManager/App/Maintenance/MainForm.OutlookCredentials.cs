@@ -75,68 +75,102 @@ internal sealed partial class MainForm
             ? list.CheckedIndices.Cast<int>().Select(i => entries[i]).ToArray() : null;
     }
 
-    private async Task ClearOutlookCredentials()
+    private async Task ClearOutlookCredentials(
+        Func<MaintenanceRequest, Action<string>, Action?, Task<(MaintenanceResult, int, string)>>? smokeTransport = null)
     {
-        if (busy || credentialResultUnknown || Selected is not { CanConnect: true } selected) return;
+        string operationId = Guid.NewGuid().ToString();
+        var selected = Selected;
+        string computer = "(адрес не проверен)";
+        string stage = "target";
+        string expectedSid = "(ожидается подтверждение WinRM)";
+        string user = selected is null ? "(не выбран)" : $"{selected.Domain}\\{selected.User}";
+        void Record(string point, string detail, int code = 0) => Trace(
+            $"Outlook / {operationId} / {CredentialDiagnostics.Title(point)}", computer,
+            $"Пользователь={user}; ID сеанса={selected?.Id}; ожидаемый SID={expectedSid}; {CredentialDiagnostics.SafeMessage(detail)}", code);
+
+        // Record even invalid targets and refusals before creating the PowerShell process.
+        try { computer = Connection.ValidateHost(host.Text); }
+        catch (Exception ex)
+        {
+            Record(stage,"Попытка очистки.");
+            foreach (var error in CredentialDiagnostics.ExceptionDetails(stage,ex)) Record(stage,error.Detail,error.Code);
+            Finish("Не удалось удалить сохранённые данные входа",Color.Firebrick,true);
+            return;
+        }
+        Record(stage,"Попытка очистки.");
+        if (busy || credentialResultUnknown || selected is not { CanConnect: true })
+        {
+            Record(stage,"Нет активного сеанса, уже выполняется операция или предыдущий результат не подтверждён.");
+            Finish("Не удалось удалить сохранённые данные входа",Color.Firebrick,true);
+            return;
+        }
+
         busy = servicing = true;
         host.Enabled = grid.Enabled = refresh.Enabled = consent.Enabled = noConsent.Enabled = timeout.Enabled = elevate.Enabled = false;
         UpdateConnect();
-        bool sent = false;
+        bool dispatched = false;
         try
         {
-            var request = new MaintenanceRequest("CredentialsInspect", Connection.ValidateHost(host.Text),
-                MaintenanceClient.LocalMachineId(), selected.Id, selected.User, selected.Domain,
-                OperationId: Guid.NewGuid().ToString());
+            var request = new MaintenanceRequest("CredentialsInspect", computer,
+                MaintenanceClient.LocalMachineId(), selected.Id, selected.User, selected.Domain, OperationId: operationId);
             CredentialStatus("Проверка выбранного сеанса и поиск записей…", SystemColors.ControlText);
-            var (inspection, code, stderr) = await MaintenanceClient.Run(request);
+            var (inspection, code, stderr) = await Invoke(request);
             if (code != 0 || !inspection.Completed || !inspection.Verified || !string.IsNullOrWhiteSpace(stderr)
-                || inspection.SessionId != request.SessionId || inspection.OperationId != request.OperationId
-                || !string.Equals(inspection.User,$"{selected.Domain}\\{selected.User}",StringComparison.OrdinalIgnoreCase)
+                || inspection.SessionId != request.SessionId || inspection.OperationId != operationId
+                || !string.Equals(inspection.User,user,StringComparison.OrdinalIgnoreCase)
                 || string.IsNullOrEmpty(inspection.MachineId) || string.IsNullOrEmpty(inspection.Sid)
                 || string.IsNullOrEmpty(inspection.CredentialLogon) || inspection.CredentialEntries is null)
-                throw new InvalidOperationException();
+                throw new InvalidOperationException("Предварительная проверка не подтвердила доступ и идентичность цели.");
+            expectedSid = inspection.Sid;
+            Record("identity","SID и интерактивный вход закреплены для удаления.");
             if (inspection.CredentialEntries.Length == 0)
             {
-                CredentialStatus("Подходящие сохранённые данные входа не найдены",SystemColors.ControlText);
+                Finish("Подходящие сохранённые данные входа не найдены",SystemColors.ControlText);
                 return;
             }
 
+            stage = "confirm";
+            Record(stage,$"Найдено записей: {inspection.CredentialEntries.Length}.");
             var selection = ConfirmCredentialSelection(inspection.CredentialEntries);
             if (selection is not { Length: > 0 })
             {
-                CredentialStatus("Очистка отменена.",SystemColors.ControlText);
+                Finish("Очистка отменена.",SystemColors.ControlText);
                 return;
             }
+
+            Record(stage,$"Подтверждено записей: {selection.Length}.");
             CredentialStatus("Удаление и проверка выбранных записей…",SystemColors.ControlText);
             request = request with { Action = "CredentialsDelete", Sid = inspection.Sid, MachineId = inspection.MachineId,
-                CredentialLogon = inspection.CredentialLogon, CredentialSelection = selection,
-                OperationId = Guid.NewGuid().ToString() };
-            sent = true;
-            var (result, deleteCode, deleteError) = await MaintenanceClient.Run(request);
-            if (!result.Completed || result.OperationId != request.OperationId || !string.IsNullOrWhiteSpace(deleteError))
-                throw new InvalidOperationException();
+                CredentialLogon = inspection.CredentialLogon, CredentialSelection = selection };
+            var (result, deleteCode, deleteError) = await Invoke(request, () => dispatched = true);
+            if (!result.Completed || result.OperationId != operationId || !string.IsNullOrWhiteSpace(deleteError))
+                throw new InvalidOperationException("Нет полного подтверждённого отчёта об удалении.");
             if (!result.Verified && deleteCode == 1)
             {
-                sent = false;
-                throw new InvalidOperationException();
+                dispatched = false;
+                throw new InvalidOperationException("Помощник остановился до начала удаления.");
             }
             if (!result.Verified || result.SessionId != request.SessionId || result.Sid != request.Sid || result.MachineId != request.MachineId
                 || result.CredentialLogon != request.CredentialLogon || result.Success < 0 || result.Failed < 0
                 || (long)result.Success+result.Failed != selection.Length || deleteCode != (result.Failed == 0 ? 0 : 1))
-                throw new InvalidOperationException();
+            {
+                stage = "verify";
+                throw new InvalidOperationException("Ответ не соответствует подтверждённой цели или выбранным записям.");
+            }
+
             if (result.Failed == 0)
-                CredentialStatus($"Сохранённые данные входа удалены. Удалено записей: {result.Success}",Color.ForestGreen);
+                Finish($"Сохранённые данные входа удалены. Удалено записей: {result.Success}",Color.ForestGreen);
             else if (result.Success > 0)
-                CredentialStatus($"Удалено {result.Success} записей, не удалось удалить {result.Failed}",Color.DarkOrange);
+                Finish($"Удалено {result.Success} записей, не удалось удалить {result.Failed}",Color.DarkOrange,true);
             else
-                CredentialStatus("Не удалось удалить сохранённые данные входа",Color.Firebrick);
+                Finish("Не удалось удалить сохранённые данные входа",Color.Firebrick,true);
         }
-        catch
+        catch (Exception ex)
         {
-            credentialResultUnknown = sent;
-            CredentialStatus(sent ? "Результат удаления не подтверждён"
-                : "Не удалось удалить сохранённые данные входа\nКонтекст или доступ к хранилищу выбранного сеанса не подтверждён.", sent ? Color.DarkOrange : Color.Firebrick);
-            if (!sent) infoTips.SetToolTip(credentialStatus,"Проверьте доступ WinRM и контекст выбранного активного сеанса.");
+            foreach (var error in CredentialDiagnostics.ExceptionDetails(stage,ex)) Record(stage,error.Detail,error.Code);
+            credentialResultUnknown = dispatched;
+            Finish(dispatched ? "Результат удаления не подтверждён"
+                : "Не удалось удалить сохранённые данные входа", dispatched ? Color.DarkOrange : Color.Firebrick,true);
         }
         finally
         {
@@ -144,6 +178,36 @@ internal sealed partial class MainForm
             host.Enabled = grid.Enabled = refresh.Enabled = consent.Enabled = noConsent.Enabled = timeout.Enabled = true;
             elevate.Enabled = !isElevated;
             UpdateConnect();
+        }
+
+        async Task<(MaintenanceResult, int, string)> Invoke(MaintenanceRequest request, Action? onDispatch = null)
+        {
+            stage = "launch";
+            Record(stage,$"Запрос {request.Action}.");
+            Action<string> progress = detail => Record("launch",detail);
+            var (result, exit, stderr) = await (smokeTransport is null
+                ? MaintenanceClient.Run(request, launchProgress: progress, requestDispatched: onDispatch)
+                : smokeTransport(request, progress, onDispatch));
+            Record("launch",$"Код завершения помощника={result.Code}; код процесса={exit}.");
+            if (result.OperationId == operationId && result.CredentialDiagnostics is { } entries)
+            {
+                string? failureStage = null;
+                foreach (var diagnostic in entries)
+                {
+                    stage = diagnostic.Stage;
+                    Record(stage,diagnostic.Detail,diagnostic.Code);
+                    if (diagnostic.Code != 0) failureStage = stage;
+                }
+                if (failureStage is not null && !result.Verified) stage = failureStage;
+            }
+            if (!string.IsNullOrWhiteSpace(stderr)) Record("launch","Транспорт вернул stderr. Содержимое исключено из журнала.");
+            return (result,exit,stderr);
+        }
+
+        void Finish(string message, Color color, bool failure = false)
+        {
+            Record("final",failure ? $"{message}. Этап остановки: {CredentialDiagnostics.Title(stage)}." : message);
+            CredentialStatus(failure ? $"{message}\nЭтап: {CredentialDiagnostics.Title(stage)}. Откройте диагностику." : message,color);
         }
     }
 }

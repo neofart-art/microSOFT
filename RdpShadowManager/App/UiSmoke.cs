@@ -77,6 +77,10 @@ internal static class UiSmoke
         while (!systemChecks.IsCompleted) { Application.DoEvents(); Thread.Sleep(10); }
         systemChecks.GetAwaiter().GetResult();
         checks.Add("PASS: additional PC info categories, readonly copy, partial/unknown states, access denial and single-flight refresh (synthetic fixtures)");
+        var diagnostics = MainForm.CheckDiagnostics(output);
+        while (!diagnostics.IsCompleted) { Application.DoEvents(); Thread.Sleep(10); }
+        diagnostics.GetAwaiter().GetResult();
+        checks.Add("PASS: live diagnostic journal, modeless reactivation/reopen, copy/save, stage errors, timeout and redaction");
         MainForm.CheckHiddenPowerShell();
         checks.Add("PASS: real hidden Windows PowerShell process reports GetConsoleWindow=0; no console was allocated");
         PowerSmoke.Run(output);
