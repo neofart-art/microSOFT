@@ -19,6 +19,24 @@ public static class OutlookCredentialVaultTest
         public string TargetAlias, UserName;
     }
 
+    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)] struct Profile
+    {
+        public int Size, Flags;
+        public string User, Path, DefaultPath, Server, Policy;
+        public IntPtr Handle;
+    }
+
+    [DllImport("userenv.dll", EntryPoint="LoadUserProfileW", CharSet=CharSet.Unicode, SetLastError=true)]
+    static extern bool LoadUserProfile(IntPtr token, ref Profile profile);
+    [DllImport("userenv.dll", SetLastError=true)] static extern bool UnloadUserProfile(IntPtr token, IntPtr profile);
+
+    static IntPtr Load(IntPtr token, string name)
+    {
+        var profile=new Profile { Size=Marshal.SizeOf(typeof(Profile)), Flags=1, User=name };
+        if (!LoadUserProfile(token,ref profile)) throw new Win32Exception(Marshal.GetLastWin32Error(),"Test profile could not load");
+        return profile.Handle;
+    }
+
     [DllImport("advapi32.dll", EntryPoint="LogonUserW", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool LogonUser(string user,string machine,IntPtr password,int type,int provider,out IntPtr token);
     [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
@@ -45,7 +63,7 @@ public static class OutlookCredentialVaultTest
     static void Write(string name)
     {
         var entry=new TestCredential { Type=1, Persist=1, Target=name, UserName="fixture" };
-        if (!CredWrite(ref entry,0)) throw new Win32Exception();
+        if (!CredWrite(ref entry,0)) throw new Win32Exception(Marshal.GetLastWin32Error(),"Synthetic credential could not be written");
     }
 
     static bool Has(string name)
@@ -56,7 +74,7 @@ public static class OutlookCredentialVaultTest
         {
             int error=Marshal.GetLastWin32Error();
             if (error==1168) return false;
-            throw new Win32Exception(error);
+            throw new Win32Exception(error,"Synthetic credential store could not be queried");
         }
         try { return count>0; }
         finally { CredFree(entries); }
@@ -72,11 +90,13 @@ public static class OutlookCredentialVaultTest
         string selected="MicrosoftOffice16_Data:SSPI:" + Guid.NewGuid().ToString("N") + "@example.invalid";
         string uncheckedEntry="MicrosoftOffice15_Data:SSPI:" + Guid.NewGuid().ToString("N") + "@example.invalid";
         string unrelated="RsmFixture:" + Guid.NewGuid().ToString("N");
-        IntPtr first=IntPtr.Zero, second=IntPtr.Zero;
+        IntPtr first=IntPtr.Zero, second=IntPtr.Zero, firstProfile=IntPtr.Zero, secondProfile=IntPtr.Zero;
         try
         {
             first=Login(a,ap);
             second=Login(b,bp);
+            firstProfile=Load(first,a);
+            secondProfile=Load(second,b);
             using (WindowsIdentity.Impersonate(first))
             {
                 Write(selected); Write(uncheckedEntry); Write(unrelated);
@@ -98,6 +118,8 @@ public static class OutlookCredentialVaultTest
         }
         finally
         {
+            if (firstProfile!=IntPtr.Zero) UnloadUserProfile(first,firstProfile);
+            if (secondProfile!=IntPtr.Zero) UnloadUserProfile(second,secondProfile);
             if (first!=IntPtr.Zero) CloseHandle(first);
             if (second!=IntPtr.Zero) CloseHandle(second);
         }
@@ -125,5 +147,8 @@ try {
     Write-Host 'Windows Credential Manager: selected entry absent in the first logon, unchecked and unrelated entries preserved, second logon unchanged.'
 } finally {
     foreach ($password in $passwords) { $password.Dispose() }
-    foreach ($account in $created) { Remove-LocalUser -SID $account.SID }
+    foreach ($account in $created) {
+        Get-CimInstance Win32_UserProfile -Filter "SID='$($account.SID.Value)'" | Remove-CimInstance
+        Remove-LocalUser -SID $account.SID
+    }
 }
