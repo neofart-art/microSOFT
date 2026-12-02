@@ -64,7 +64,7 @@ var byPath = new Dictionary<string, byte[]>
 Task<Stream> Open(RemoteLog f, CancellationToken _) => Task.FromResult<Stream>(new MemoryStream(byPath[f.Path]));
 var scan = await Logs.ScanAsync([current, rotated, mailbox, bad, truncated], Open, query, zone, [], _ => { }, default);
 Check(scan.Events[0].Time == start && scan.Events[2].Time.Year == 2026, "syslog year and zone across midnight");
-Check(scan.Events[0].Sources.Count == 2, "gzip, NUL and duplicate evidence");
+Check(scan.Events[0].Sources.Any(s => s.StartsWith(rotated.Path)) && scan.Events[0].Sources.Any(s => s.StartsWith(current.Path)), "gzip, NUL and duplicate evidence");
 Check(scan.Warnings.Any(w => w.Contains("UTF-8")) && scan.Warnings.Any(w => w.Contains("повреждённый")), "corruption and encoding reported");
 Check(scan.Warnings.Any(w => w.Contains("Размер в gzip")), "truncated gzip trailer reported");
 var imap = scan.Events.Single(e => e.Component == "mailbox");
