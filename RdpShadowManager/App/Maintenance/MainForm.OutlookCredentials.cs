@@ -76,7 +76,8 @@ internal sealed partial class MainForm
     }
 
     private async Task ClearOutlookCredentials(
-        Func<MaintenanceRequest, Action<string>, Action?, Task<(MaintenanceResult, int, string)>>? smokeTransport = null)
+        Func<MaintenanceRequest, Action<string>, Action?, Task<(MaintenanceResult, int, string)>>? smokeTransport = null,
+        Func<CredentialEntry[], CredentialEntry[]?>? smokeSelection = null)
     {
         string operationId = Guid.NewGuid().ToString();
         var selected = Selected;
@@ -115,12 +116,10 @@ internal sealed partial class MainForm
                 MaintenanceClient.LocalMachineId(), selected.Id, selected.User, selected.Domain, OperationId: operationId);
             CredentialStatus("Проверка выбранного сеанса и поиск записей…", SystemColors.ControlText);
             var (inspection, code, stderr) = await Invoke(request);
-            if (code != 0 || !inspection.Completed || !inspection.Verified || !string.IsNullOrWhiteSpace(stderr)
-                || inspection.SessionId != request.SessionId || inspection.OperationId != operationId
-                || !string.Equals(inspection.User,user,StringComparison.OrdinalIgnoreCase)
-                || string.IsNullOrEmpty(inspection.MachineId) || string.IsNullOrEmpty(inspection.Sid)
-                || string.IsNullOrEmpty(inspection.CredentialLogon) || inspection.CredentialEntries is null)
-                throw new InvalidOperationException("Предварительная проверка не подтвердила доступ и идентичность цели.");
+            stage = "verify";
+            var inspectionIssues = CredentialResponses.Inspect(request, inspection, code, stderr);
+            if (inspectionIssues.Length > 0)
+                throw new InvalidOperationException("Предварительная проверка отклонена: " + string.Join(" ", inspectionIssues));
             expectedSid = inspection.Sid;
             Record("identity","SID и интерактивный вход закреплены для удаления.");
             if (inspection.CredentialEntries.Length == 0)
@@ -131,7 +130,7 @@ internal sealed partial class MainForm
 
             stage = "confirm";
             Record(stage,$"Найдено записей: {inspection.CredentialEntries.Length}.");
-            var selection = ConfirmCredentialSelection(inspection.CredentialEntries);
+            var selection = smokeSelection is null ? ConfirmCredentialSelection(inspection.CredentialEntries) : smokeSelection(inspection.CredentialEntries);
             if (selection is not { Length: > 0 })
             {
                 Finish("Очистка отменена.",SystemColors.ControlText);
@@ -143,20 +142,18 @@ internal sealed partial class MainForm
             request = request with { Action = "CredentialsDelete", Sid = inspection.Sid, MachineId = inspection.MachineId,
                 CredentialLogon = inspection.CredentialLogon, CredentialSelection = selection };
             var (result, deleteCode, deleteError) = await Invoke(request, () => dispatched = true);
-            if (!result.Completed || result.OperationId != operationId || !string.IsNullOrWhiteSpace(deleteError))
-                throw new InvalidOperationException("Нет полного подтверждённого отчёта об удалении.");
+            stage = "verify";
+            var envelopeIssues = CredentialResponses.Envelope(request, result, deleteCode, deleteError);
+            if (envelopeIssues.Length > 0)
+                throw new InvalidOperationException("Отчёт удаления отклонён: " + string.Join(" ", envelopeIssues));
             if (!result.Verified && deleteCode == 1)
             {
                 dispatched = false;
                 throw new InvalidOperationException("Помощник остановился до начала удаления.");
             }
-            if (!result.Verified || result.SessionId != request.SessionId || result.Sid != request.Sid || result.MachineId != request.MachineId
-                || result.CredentialLogon != request.CredentialLogon || result.Success < 0 || result.Failed < 0
-                || (long)result.Success+result.Failed != selection.Length || deleteCode != (result.Failed == 0 ? 0 : 1))
-            {
-                stage = "verify";
-                throw new InvalidOperationException("Ответ не соответствует подтверждённой цели или выбранным записям.");
-            }
+            var deletionIssues = CredentialResponses.Delete(request, result, deleteCode, deleteError);
+            if (deletionIssues.Length > 0)
+                throw new InvalidOperationException("Проверка результата удаления отклонена: " + string.Join(" ", deletionIssues));
 
             if (result.Failed == 0)
                 Finish($"Сохранённые данные входа удалены. Удалено записей: {result.Success}",Color.ForestGreen);
@@ -200,7 +197,11 @@ internal sealed partial class MainForm
                 }
                 if (failureStage is not null && !result.Verified) stage = failureStage;
             }
-            if (!string.IsNullOrWhiteSpace(stderr)) Record("launch","Транспорт вернул stderr. Содержимое исключено из журнала.");
+            var streams = PowerShellDiagnostics.Analyze(stderr);
+            if (streams.ServiceMessages.Length > 0 || streams.Errors.Length > 0)
+                Record("launch",$"stderr: служебных сообщений={streams.ServiceMessages.Length}; ошибок/нераспознанных={streams.Errors.Length}.");
+            foreach (var message in streams.ServiceMessages) Record("launch","PowerShell / служебный: " + CredentialDiagnostics.StreamMessage(message));
+            foreach (var message in streams.Errors) Record("launch","PowerShell / ошибка: " + CredentialDiagnostics.StreamMessage(message));
             return (result,exit,stderr);
         }
 

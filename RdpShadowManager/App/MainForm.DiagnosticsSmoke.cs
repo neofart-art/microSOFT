@@ -66,5 +66,6 @@ internal sealed partial class MainForm
             log.Journal.Contains("код=1460"), "Missing timeout or inner/native error");
         log.Close();
         form.Close();
+        await CheckCredentialResponses();
     }
 }

@@ -26,16 +26,27 @@ internal static class CredentialDiagnostics
         _ => "получение отчёта"
     };
 
-    // Do not log stdout, stderr, request JSON or native credential objects.
+    // Never log raw stdout/stderr, request JSON or native credential objects.
+    // Only classified, redacted stream messages and operation/identity metadata are allowed.
     // The remote helper supplies only operation messages, identity metadata and error codes.
     internal static string SafeMessage(string message)
     {
         if (string.IsNullOrWhiteSpace(message)) return "";
         // Keep native/transport descriptions, but remove common authentication data formats.
-        var text = Regex.Replace(message, @"(?im)(?:password|passwd|пароль|token|токен|authorization|credentialblob|securestring|secret)\s*[:=]\s*[^\r\n]*", "[скрыто]");
+        var text = Regex.Replace(message, """(?im)(?:password|passwd|пароль|token|токен|authorization|credentialblob|securestring|secret)(?:["\']|\s)*[:=]\s*[^\r\n]*""", "[скрыто]");
         text = Regex.Replace(text, @"(?i)\b(https?://)[^/@\s]+:[^/@\s]+@", "$1[скрыто]@");
         text = Regex.Replace(text, @"(?i)\b(Basic|Bearer)\s+[A-Za-z0-9._+/=-]+", "[скрыто]");
         return text.Length <= 2000 ? text : text[..2000] + "…";
+    }
+
+    internal static string StreamMessage(string message)
+    {
+        // Parser failures/unknown XML may contain serialized objects, command text and secrets.
+        if (message.StartsWith("Не удалось разобрать служебный XML PowerShell:", StringComparison.Ordinal))
+            return "Некорректный CLIXML: подробное XML-содержимое скрыто; ответ заблокирован.";
+        if (message.StartsWith("Неизвестный поток PowerShell:", StringComparison.Ordinal))
+            return "Неизвестный поток CLIXML: сериализованные данные скрыты; ответ заблокирован.";
+        return SafeMessage(message);
     }
 
     internal static IEnumerable<CredentialDiagnostic> ExceptionDetails(string stage, Exception exception)
