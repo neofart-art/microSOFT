@@ -48,6 +48,16 @@ public static class OutlookCredentialVaultTest
     [DllImport("advapi32.dll", EntryPoint="CredDeleteW", CharSet=CharSet.Unicode, SetLastError=true)]
     static extern bool CredDelete(string target,uint kind,uint flags);
 
+    [DllImport("advapi32.dll", SetLastError=true)]
+    static extern bool GetTokenInformation(IntPtr token,int kind,out int value,int size,out int used);
+
+    static int Session(IntPtr token)
+    {
+        int value, used;
+        if (!GetTokenInformation(token,12,out value,4,out used)) throw new Win32Exception();
+        return value;
+    }
+
     static IntPtr Login(string name,System.Security.SecureString password)
     {
         IntPtr ptr=Marshal.SecureStringToGlobalAllocUnicode(password);
@@ -97,13 +107,24 @@ public static class OutlookCredentialVaultTest
             second=Login(b,bp);
             firstProfile=Load(first,a);
             secondProfile=Load(second,b);
+            string firstSid, secondSid, firstLogon;
+            using (var identity=new WindowsIdentity(first)) firstSid=identity.User.Value;
+            using (var identity=new WindowsIdentity(second)) secondSid=identity.User.Value;
+            int firstSession=Session(first), secondSession=Session(second);
+            var diagnostics=new List<OutlookCredentialsNative.Diagnostic>();
             using (WindowsIdentity.Impersonate(first))
             {
+                firstLogon=OutlookCredentialsNative.VerifyEffectiveLogon(firstSession,firstSid,null,diagnostics);
                 Write(selected); Write(uncheckedEntry); Write(unrelated);
             }
             using (WindowsIdentity.Impersonate(second))
             {
-                Require(!Has(selected));
+                var secondLogon=OutlookCredentialsNative.VerifyEffectiveLogon(secondSession,secondSid,null,diagnostics);
+                Require(firstLogon != secondLogon);
+                bool mismatch=false;
+                try { OutlookCredentialsNative.VerifyEffectiveLogon(secondSession,firstSid,firstLogon,diagnostics); }
+                catch (InvalidOperationException) { mismatch=true; }
+                Require(mismatch && !Has(selected));
                 Write(selected);
             }
             using (WindowsIdentity.Impersonate(first))

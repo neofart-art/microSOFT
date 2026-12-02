@@ -271,6 +271,12 @@ try {
         $result.CredentialDiagnostics=@(@{Stage='launch';Detail='Удалённый помощник запущен.';Code=0})
     }
     Assert-RemotingContext
+    if ($credentialAction) {
+        $transportIdentity=[Security.Principal.WindowsIdentity]::GetCurrent()
+        try {
+            $result.CredentialDiagnostics+=@{Stage='launch';Detail=("Контекст WinRM: SID={0}; ID сеанса процесса={1}" -f $transportIdentity.User.Value,([Diagnostics.Process]::GetCurrentProcess()).SessionId);Code=0}
+        } finally { $transportIdentity.Dispose() }
+    }
     $credentialStage='target'
     $allowed = @('Action','Computer','LocalMachineId','SessionId','User','Domain','Sid','MachineId','Versions','CloseOutlook','BackupId','OperationId','ClientIPv4','CredentialLogon','CredentialSelection')
     foreach ($p in $r.PSObject.Properties.Name) { if ($p -notin $allowed) { throw "Неизвестный параметр: $p" } }

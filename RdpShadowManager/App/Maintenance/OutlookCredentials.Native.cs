@@ -157,6 +157,20 @@ public static class OutlookCredentialsNative
         finally { LsaFreeReturnBuffer(data); }
     }
 
+    internal static string VerifyEffectiveLogon(int session, string sid, string expected, List<Diagnostic> diagnostics)
+    {
+        using (var effective=WindowsIdentity.GetCurrent(true))
+        {
+            if (effective == null) throw new InvalidOperationException("У потока нет пользовательского контекста.");
+            var id=VerifyIdentity(effective.Token,session,sid,diagnostics);
+            var logon=LogonKey(id);
+            if (!string.IsNullOrEmpty(expected) && logon != expected)
+                throw new InvalidOperationException("Изменился идентификатор интерактивного входа.");
+            VerifyInteractive(id,session,sid,diagnostics);
+            return logon;
+        }
+    }
+
     static string LogonKey(Luid id) { return id.High.ToString("X8") + id.Low.ToString("X8"); }
 
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
@@ -332,13 +346,7 @@ public static class OutlookCredentialsNative
             {
                 Note(diagnostics,stage,"Поток вошёл в выбранный пользовательский контекст.");
                 stage = "identity";
-                using (var effective=WindowsIdentity.GetCurrent(true))
-                {
-                    if (effective == null) throw new InvalidOperationException("У потока нет пользовательского контекста.");
-                    var id=VerifyIdentity(effective.Token,session,sid,diagnostics);
-                    if (LogonKey(id) != logon) throw new InvalidOperationException("Изменился идентификатор интерактивного входа.");
-                    VerifyInteractive(id,session,sid,diagnostics);
-                }
+                VerifyEffectiveLogon(session,sid,logon,diagnostics);
                 CheckActive(session);
                 stage = "enumerate";
                 Note(diagnostics,stage,"Чтение метаданных Windows Credential Manager.");
