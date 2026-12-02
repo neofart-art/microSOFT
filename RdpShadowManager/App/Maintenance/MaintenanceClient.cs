@@ -2,15 +2,23 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Microsoft.Win32;
 using RdpShadowManager.Core;
 
 namespace RdpShadowManager;
 internal sealed record MaintenanceRequest(string Action, string Computer, string LocalMachineId, int SessionId,
     string User, string Domain, string Sid = "", string MachineId = "", string[]? Versions = null,
-    bool CloseOutlook = false, string BackupId = "", string OperationId = "", string[]? ClientIPv4 = null);
+    bool CloseOutlook = false, string BackupId = "", string OperationId = "", string[]? ClientIPv4 = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? CredentialLogon = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CredentialEntry[]? CredentialSelection = null);
+internal sealed record CredentialEntry(string Name, uint Type, string Stamp);
 internal sealed class MaintenanceResult
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CredentialLogon { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CredentialEntry[]? CredentialEntries { get; set; }
     public SystemInfoData? SystemInfo { get; set; }
     public string OutlookDetectionError { get; set; } = "";
     public bool Completed { get; set; }
@@ -69,7 +77,16 @@ internal static class MaintenanceClient
         using var resource = Assembly.GetExecutingAssembly().GetManifestResourceStream("RdpShadowManager.Maintenance.RemoteMaintenance.ps1")
             ?? throw new InvalidOperationException("Удалённый помощник отсутствует в сборке.");
         using var reader = new StreamReader(resource, Encoding.UTF8);
-        var helper = Convert.ToBase64String(Encoding.UTF8.GetBytes(await reader.ReadToEndAsync()));
+        var source = await reader.ReadToEndAsync();
+        bool credentials = request.Action is "CredentialsInspect" or "CredentialsDelete";
+        if (credentials)
+        {
+            using var native = Assembly.GetExecutingAssembly().GetManifestResourceStream("RdpShadowManager.Maintenance.OutlookCredentials.Native.cs")
+                ?? throw new InvalidOperationException("Помощник очистки отсутствует в сборке.");
+            using var nativeReader = new StreamReader(native, Encoding.UTF8);
+            source = source.Replace("__RSM_CREDENTIAL_NATIVE__", Convert.ToBase64String(Encoding.UTF8.GetBytes(await nativeReader.ReadToEndAsync())));
+        }
+        var helper = Convert.ToBase64String(Encoding.UTF8.GetBytes(source));
         var input = Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request)));
         // Both substituted strings are Base64 only. User strings never become PowerShell source.
         var wrapper = $$"""

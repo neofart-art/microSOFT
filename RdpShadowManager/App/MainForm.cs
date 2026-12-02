@@ -36,9 +36,9 @@ internal sealed partial class MainForm : Form
             Icon = new Icon(iconStream, 256, 256);
         ShowIcon = true; ShowInTaskbar = true;
         ClientSize = new(1440, 1000); MinimumSize = new(1280, 800);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 9, Padding = new(12), Margin = Padding.Empty };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 10, Padding = new(12), Margin = Padding.Empty };
         layout.RowStyles.Add(new(SizeType.AutoSize)); layout.RowStyles.Add(new(SizeType.Percent, 100));
-        for (int i=2;i<9;i++) layout.RowStyles.Add(new(SizeType.AutoSize));
+        for (int i=2;i<10;i++) layout.RowStyles.Add(new(SizeType.AutoSize));
         var shell = new SplitContainer { Dock = DockStyle.Fill, Size = ClientSize, SplitterWidth = 8,
             Panel1MinSize = 500, Panel2MinSize = 380, SplitterDistance = 920 };
         Controls.Add(shell); shell.Panel1.Controls.Add(layout);
@@ -72,13 +72,13 @@ internal sealed partial class MainForm : Form
         serviceLayout.SizeChanged += (_, _) => serviceNotice.MaximumSize = new(Math.Max(100, serviceLayout.ClientSize.Width - 6), 0);
         serviceLayout.Controls.Add(Row(repair, target), 0, 0); serviceLayout.Controls.Add(serviceNotice, 0, 1);
         maintenance.Controls.Add(serviceLayout);
-        layout.Controls.Add(maintenance,0,5); layout.Controls.Add(status,0,6);
+        layout.Controls.Add(maintenance,0,5); layout.Controls.Add(BuildOutlookCredentials(),0,6); layout.Controls.Add(status,0,7);
         var toggle = new CheckBox { Text = "Диагностика", AutoSize = true };
-        layout.Controls.Add(toggle,0,7);
+        layout.Controls.Add(toggle,0,8);
         diagnostics.Height = 150;
         var copy = new Button { Text = "Копировать", AutoSize = true, Dock = DockStyle.Bottom };
-        diagnostics.Controls.Add(log); diagnostics.Controls.Add(copy); layout.Controls.Add(diagnostics,0,8);
-        toggle.CheckedChanged += (_,_) => { diagnostics.Visible = toggle.Checked; layout.RowStyles[8].SizeType = SizeType.Absolute; layout.RowStyles[8].Height = toggle.Checked ? 150 : 0; };
+        diagnostics.Controls.Add(log); diagnostics.Controls.Add(copy); layout.Controls.Add(diagnostics,0,9);
+        toggle.CheckedChanged += (_,_) => { diagnostics.Visible = toggle.Checked; layout.RowStyles[9].SizeType = SizeType.Absolute; layout.RowStyles[9].Height = toggle.Checked ? 150 : 0; };
         copy.Click += (_,_) => { try { if (log.TextLength > 0) Clipboard.SetText(log.Text); } catch (Exception ex) { Failure("Копирование", host.Text, ex); } };
         host.TextChanged += (_,_) => { if (updatingHistory) return; revision++; ClearComputerInfo(); ClearServiceNotice(); request?.Cancel(); grid.DataSource = null; UpdateConnect(); status.Text = "Компьютер изменён. Получите сеансы заново."; };
         grid.SelectionChanged += (_,_) =>
@@ -131,6 +131,7 @@ internal sealed partial class MainForm : Form
     private void UpdateConnect()
     {
         UpdatePowerButtons();
+        UpdateCredentialTarget();
         moreSystemInfo.Enabled = !busy && !string.IsNullOrWhiteSpace(host.Text);
         connect.Enabled = !busy && Selected?.CanConnect == true;
         repair.Enabled = !busy && !serviceUncertain && Selected?.CanConnect == true;

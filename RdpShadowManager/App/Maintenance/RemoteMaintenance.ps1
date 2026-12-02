@@ -135,6 +135,8 @@ function Get-SystemInformation([string[]]$sections=@('computer','performance','v
 }
 function Get-RequestPolicy([string]$action) {
     switch ($action) {
+        'CredentialsInspect' { return @{RequiresSession=$true;RequiresPinnedMachine=$false} }
+        'CredentialsDelete' { return @{RequiresSession=$true;RequiresPinnedMachine=$true} }
         'Inspect' { return @{RequiresSession=$true;RequiresPinnedMachine=$false} }
         {$_ -in @('Apply','RestorePreview','Restore')} { return @{RequiresSession=$true;RequiresPinnedMachine=$true} }
         {$_ -in @('ComputerInfo','ConnectionInfo','SystemInfo')} { return @{RequiresSession=$false;RequiresPinnedMachine=$false} }
@@ -256,7 +258,7 @@ function Get-ComputerInformation {
 try {
     Assert-RemotingContext
     $r = $RequestJson | ConvertFrom-Json
-    $allowed = @('Action','Computer','LocalMachineId','SessionId','User','Domain','Sid','MachineId','Versions','CloseOutlook','BackupId','OperationId','ClientIPv4')
+    $allowed = @('Action','Computer','LocalMachineId','SessionId','User','Domain','Sid','MachineId','Versions','CloseOutlook','BackupId','OperationId','ClientIPv4','CredentialLogon','CredentialSelection')
     foreach ($p in $r.PSObject.Properties.Name) { if ($p -notin $allowed) { throw "Неизвестный параметр: $p" } }
     $policy=Get-RequestPolicy ([string]$r.Action)
     if ($policy.RequiresSession -and [int]$r.SessionId -le 0) { throw 'Некорректный ID сеанса.' }
@@ -331,7 +333,7 @@ public static class RsmNative {
         if (-not $user -or -not $domain -or [RsmNative]::State([int]$r.SessionId) -ne 0) { throw 'Сеанс завершён, не активен или сведения о пользователе недоступны.' }
         if ($user -ine $r.User -or $domain -ine $r.Domain) { throw 'Пользователь выбранного сеанса изменился. Обновите список.' }
         $sid=([Security.Principal.NTAccount]::new($domain,$user)).Translate([Security.Principal.SecurityIdentifier]).Value
-        if (-not $sid -or ($r.Action -ne 'Inspect' -and $sid -ne $r.Sid)) { throw 'SID пользователя изменился или не определён.' }
+        if (-not $sid -or ($r.Action -notin @('Inspect','CredentialsInspect') -and $sid -ne $r.Sid)) { throw 'SID пользователя изменился или не определён.' }
         $hku=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::Users,[Microsoft.Win32.RegistryView]::Registry64)
         try { $profile=$hku.OpenSubKey($sid); if (-not $profile) { throw "Профиль HKEY_USERS\$sid не загружен или недоступен." }; $profile.Dispose() } finally { $hku.Dispose() }
         $result.User="$domain\$user"; $result.Sid=$sid; $result.SessionId=[int]$r.SessionId
@@ -340,6 +342,42 @@ public static class RsmNative {
     $lock=[Threading.Mutex]::new($false,'Global\RdpShadowManager-Maintenance')
     try { $held=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $held=$true }
     if (-not $held) { throw 'На этом компьютере уже выполняется обслуживание. Дождитесь его завершения.' }
+    if ($r.Action -in @('CredentialsInspect','CredentialsDelete')) {
+        $invoking=$false
+        try {
+            if (-not ('OutlookCredentialsNative' -as [type])) {
+                $native = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('__RSM_CREDENTIAL_NATIVE__'))
+                Add-Type -TypeDefinition $native -ReferencedAssemblies System.dll,System.Core.dll -ErrorAction Stop
+            }
+            $selection=$null
+            $logon=''
+            if ($r.Action -eq 'CredentialsDelete') {
+                $logon=[string]$r.CredentialLogon
+                $selection=[OutlookCredentialsNative+Entry[]]@(
+                    foreach ($entry in $r.CredentialSelection) {
+                        [OutlookCredentialsNative+Entry]@{Name=[string]$entry.Name;Type=[uint32]$entry.Type;Stamp=[string]$entry.Stamp}
+                    }
+                )
+            }
+            $check=[Action]{ Assert-Target }
+            $invoking=$true
+            $report=[OutlookCredentialsNative]::Run([int]$r.SessionId,[string]$result.Sid,$logon,$selection,$check)
+            $result.CredentialLogon=$report.Logon
+            $result.CredentialEntries=@($report.Entries)
+            $result.Success=$report.Deleted
+            $result.Failed=$report.Failed
+            $result.Verified=(-not $report.Unavailable -and -not $report.Unknown)
+            $result.Code=if ($result.Verified -and $report.Failed -eq 0) { 0 } else { 1 }
+            $result.Completed=(-not $report.Unknown)
+            if ($report.Unavailable) { $result.Message='Хранилище выбранного пользователя недоступно или контекст изменился.' }
+        } catch {
+            $result.Completed=($r.Action -eq 'CredentialsInspect' -or -not $invoking)
+            $result.Message='Хранилище выбранного пользователя недоступно или операция прервана.'
+            # A deletion might already have occurred if the verification read failed.
+        }
+        ConvertTo-Json -InputObject $result -Depth 8 -Compress
+        return
+    }
     function Resolve-OutlookVersions([object[]]$evidence,[string[]]$problems) {
         $issues=@($problems)
         $versions=@()

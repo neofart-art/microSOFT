@@ -7,5 +7,5 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
   </PropertyGroup>
   <ItemGroup><ProjectReference Include="../Core/Core.csproj" /></ItemGroup>
-  <ItemGroup><EmbeddedResource Include="Maintenance/RemoteMaintenance.ps1" /><EmbeddedResource Include="Resources/outlook-mascot.jpg" /><EmbeddedResource Include="Resources/app.ico" /></ItemGroup>
+  <ItemGroup><Compile Remove="Maintenance/OutlookCredentials.Native.cs" /><EmbeddedResource Include="Maintenance/OutlookCredentials.Native.cs" /><EmbeddedResource Include="Maintenance/RemoteMaintenance.ps1" /><EmbeddedResource Include="Resources/outlook-mascot.jpg" /><EmbeddedResource Include="Resources/app.ico" /></ItemGroup>
 </Project>
