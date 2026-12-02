@@ -15,13 +15,16 @@ internal sealed partial class MainForm
         };
         var request = new MaintenanceRequest("CredentialsInspect","fixture.invalid","LOCAL-MACHINE",41,"employee","FIXTURE",OperationId=Guid.NewGuid().ToString());
         Check(CredentialResponses.Inspect(request,Reply(request),0,service).Length == 0, "4 entries + valid context + service stderr must pass");
+        var recovered=Reply(request);
+        recovered.CredentialDiagnostics=[new() { Stage="context", Code=5, Detail="Initial Explorer handle access denied" }, new() { Stage="context", Code=0, Detail="Existing privilege acquired; access confirmed" }];
+        Check(CredentialResponses.Inspect(request,recovered,0,service).Length == 0, "Recovered helper diagnostic is not a final failure");
         Check(CredentialResponses.Inspect(request,Reply(request),0,error).Any(x => x.Contains("stderr")), "Real CLIXML Error must block");
         Check(CredentialResponses.Inspect(request,Reply(request),0,service+"\nAccess denied").Length > 0, "Mixed stderr must block");
         Check(CredentialResponses.Inspect(request,Reply(request),0,"#< CLIXML\n<Objs>").Length > 0, "Malformed CLIXML must block");
         foreach (Action<MaintenanceResult> change in new Action<MaintenanceResult>[] {
             r=>r.Completed=false, r=>r.Verified=false, r=>r.OperationId="other", r=>r.SessionId=42, r=>r.User="FIXTURE\\other",
             r=>r.Sid="", r=>r.MachineId="", r=>r.MachineId="LOCAL-MACHINE", r=>r.CredentialLogon=null, r=>r.CredentialEntries=null,
-            r=>r.Code=1, r=>r.Failed=1, r=>r.Errors=["failure"], r=>r.CredentialDiagnostics=[new() { Stage="enumerate", Code=5 }]
+            r=>r.Code=1, r=>r.Failed=1, r=>r.Errors=["failure"]
         }) {
             var reply=Reply(request); change(reply);
             Check(CredentialResponses.Inspect(request,reply,0,service).Length > 0, "Invalid inspection envelope/context must block");

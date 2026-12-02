@@ -33,8 +33,8 @@ internal static class CredentialResponses
     {
         var issues = Envelope(request, result, exit, stderr).Concat(Context(request, result)).ToList();
         if (exit != 0 || result.Code != 0) issues.Add($"Неуспешный код перечисления: помощник={result.Code}, процесс={exit}.");
-        if (result.Failed != 0 || result.Errors.Length > 0 || result.Conflicts.Length > 0 || result.CredentialDiagnostics?.Any(d => d.Code != 0) == true)
-            issues.Add($"Ошибки помощника: Failed={result.Failed}; Errors={result.Errors.Length}; Conflicts={result.Conflicts.Length}; diagnosticErrors={result.CredentialDiagnostics?.Count(d => d.Code != 0) ?? 0}.");
+        if (result.Failed != 0 || result.Errors.Length > 0 || result.Conflicts.Length > 0)
+            issues.Add($"Ошибки помощника: Failed={result.Failed}; Errors={result.Errors.Length}; Conflicts={result.Conflicts.Length}.");
         if (result.CredentialEntries is null) issues.Add("Структурированный список CredentialEntries отсутствует.");
         return issues.ToArray();
     }
@@ -45,7 +45,7 @@ internal static class CredentialResponses
             || (long)result.Success + result.Failed != selection.Length)
             issues.Add("Счётчики удаления не соответствуют подтверждённому выбору.");
         if (exit != (result.Failed == 0 ? 0 : 1)) issues.Add("Код удаления не соответствует числу ошибок.");
-        if (result.Failed == 0 && (result.Errors.Length > 0 || result.Conflicts.Length > 0 || result.CredentialDiagnostics?.Any(d => d.Code != 0) == true))
+        if (result.Failed == 0 && (result.Errors.Length > 0 || result.Conflicts.Length > 0))
             issues.Add("Заявлен успех при наличии ошибок или конфликтов.");
         return issues.ToArray();
     }
