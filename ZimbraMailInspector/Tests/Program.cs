@@ -73,6 +73,11 @@ DateTimeOffset? previous = null;
 var nginx = Logs.Parse("192.0.2.1 - - [01/Jan/2026:00:00:01 +0300] GET /", mailbox, zone, ref previous, _ => { });
 Check(nginx?.Time == start.AddSeconds(3), "nginx explicit offset");
 
+var earlier = scan with { Events = scan.Events.Take(3).ToArray(), ReadFiles = 1 };
+var later = scan with { Events = scan.Events.Skip(2).ToArray(), ReadFiles = 1 };
+var continued = Logs.Combine(earlier, later);
+Check(continued.Events.Count == scan.Events.Count && continued.ReadFiles == 2 &&
+    Delivery.Trace(continued, query).Single().Events.Any(e => e.Queue == "BBB1"), "continuation retains cross-file chain");
 var trace = Delivery.Trace(scan, query).Single();
 Check(trace.Events.Any(e => e.Queue == "BBB1"), "queue ID transition and extended search");
 Check(trace.Outcomes.Any(o => o.Status == "Доставлено локально"), "final LMTP");

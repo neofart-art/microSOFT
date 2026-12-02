@@ -28,6 +28,7 @@ public partial class MainWindow : Window
     private string[]? lastPatterns, lastLogPatterns;
     private List<RemoteLog>? searchFiles, logFiles;
     private int searchNext, logNext;
+    private ScanResult? accumulatedSearch;
     private byte[]? eml;
     private string? resolvedMailbox;
     private (string Query, string Id, string Sender, string Recipient, DateTimeOffset Start, DateTimeOffset End, bool Dumpster)? mailboxSearch;
@@ -46,7 +47,7 @@ public partial class MainWindow : Window
         Start.Text = DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
         try
         {
-            if (File.Exists(ProfileFile) && JsonSerializer.Deserialize<StoredProfile>(File.ReadAllText(ProfileFile)) is { } stored)
+            if (File.Exists(ProfileFile) && JsonSerializer.Deserialize<StoredProfile>(File.ReadAllText(ProfileFile)) is { Profile: not null, Pins: not null } stored)
             {
                 var p = stored.Profile;
                 foreach (var (endpoint, pin) in stored.Pins) pins[endpoint] = pin;
@@ -108,6 +109,8 @@ public partial class MainWindow : Window
                 _ => "Операция завершилась ошибкой."
             };
             Log(id, name, e.GetType().Name, timer);
+            if (transport is { IsConnected: false })
+                ConnectionState.Text = "Связь с SSH потеряна · подключитесь повторно";
         }
         finally
         {
@@ -215,6 +218,7 @@ public partial class MainWindow : Window
         mailboxSearch = null;
         searchFiles = logFiles = null;
         searchNext = logNext = 0;
+        accumulatedSearch = null;
     }
 
     private (DateTimeOffset Start, DateTimeOffset End) Period()
@@ -255,12 +259,14 @@ public partial class MainWindow : Window
             patterns = (raw ? lastLogPatterns : lastPatterns)!;
         }
         var queueAllowed = !raw && capabilities?.Queue == true;
+        var previousSearch = !raw && resume ? accumulatedSearch : null;
         var result = await Task.Run(async () =>
         {
             var (files, warnings) = resume ? (cached!, new List<string>()) : await session.LogsAsync(patterns, token);
             files = files.Where(file => file.ModifiedUtc >= query.Start.UtcDateTime.AddDays(-2)).ToList();
             var scan = await Logs.ScanAsync(files, session.OpenLogAsync, query, serverZone, warnings,
                 count => Dispatcher.BeginInvoke(() => Status.Text = $"Прочитано файлов: {count}"), token);
+            if (previousSearch is not null) scan = Logs.Combine(previousSearch, scan);
             var queue = "";
             if (queueAllowed)
             {
@@ -282,6 +288,7 @@ public partial class MainWindow : Window
         }
         else
         {
+            accumulatedSearch = result.scan;
             searchNext = result.scan.NextFile;
             searchFiles = result.files;
             lastSearch = query;
@@ -298,7 +305,7 @@ public partial class MainWindow : Window
     private static string Describe(Timeline trace)
     {
         var outcomes = trace.Outcomes.Select(o => $"{o.Recipient} · {o.Status}\n{o.Explanation}\n{o.Evidence?.Source}\n{o.Evidence?.Raw}");
-        var events = trace.Events.Select(e => $"{e.Time:yyyy-MM-dd HH:mm:ss zzz} · {e.Source}\n{e.Raw}\n{e.Context}");
+        var events = trace.Events.Select(e => $"{e.Time:yyyy-MM-dd HH:mm:ss zzz} · {e.Source}\n{Delivery.DescribeLog(e)}\n{e.Raw}\n{e.Context}");
         return string.Join("\n\n", outcomes.Concat(events));
     }
 
@@ -333,10 +340,11 @@ public partial class MainWindow : Window
         if (id.Length == 0 && Traces.SelectedItem is Timeline trace)
             id = trace.Events.FirstOrDefault(line => line.MessageId.Length > 0)?.MessageId ?? "";
         var sender = Sender.Text.Trim();
+        var subject = Subject.Text.Trim();
         var recipient = Recipient.Text.Trim();
         var (start, end) = Period();
         var options = next ? mailboxSearch ?? throw new InvalidOperationException("Сначала выполните поиск в ящике.")
-            : (Query: Mail.Query(id, Subject.Text.Trim(), sender), Id: id, Sender: sender, Recipient: recipient, Start: start, End: end, Dumpster: Dumpster.IsChecked == true);
+            : (Query: Mail.Query(id, subject, sender), Id: id, Sender: sender, Recipient: recipient, Start: start, End: end, Dumpster: Dumpster.IsChecked == true);
         var offset = next ? mailboxOffset + 25 : 0;
         var directory = capabilities?.Directory == true;
         var priorMailbox = resolvedMailbox;
@@ -367,18 +375,25 @@ public partial class MainWindow : Window
                     throw new InvalidOperationException("Несколько целей. Выберите конкретный ящик: " + string.Join(", ", targets));
                 mailbox = targets.FirstOrDefault() ?? mailbox;
             }
-            var dateQuery = options.Query + " after:" + options.Start.AddDays(-1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture) +
+            var dates = " after:" + options.Start.AddDays(-1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture) +
                 " before:" + options.End.AddDays(1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture);
-            var items = await session.SearchMailboxAsync(mailbox, dateQuery, offset, token, options.Dumpster);
-            return (mailbox, items);
+            var items = await session.SearchMailboxAsync(mailbox, options.Query + dates, offset, token, options.Dumpster);
+            string? fallback = null;
+            if (!next && items.Count == 0 && options.Id.Length > 0)
+            {
+                fallback = Mail.Query("", subject, sender, includeMessageId: false);
+                items = await session.SearchMailboxAsync(mailbox, fallback + dates, offset, token, options.Dumpster);
+            }
+            return (mailbox, items, fallback);
         }, token);
         resolvedMailbox = result.mailbox;
-        mailboxSearch = options;
+        mailboxSearch = result.fallback is null ? options : options with { Query = result.fallback };
         mailboxOffset = offset;
         MailboxItems.ItemsSource = result.items;
         Status.Text = $"Ящик {resolvedMailbox}, страница {offset / 25 + 1}. Кандидатов: {result.items.Count}. " +
             (result.items.Count == 0 ? "Письмо может отсутствовать в ящике. Текст и вложения из журналов восстановить нельзя."
-                : "Откройте кандидата, чтобы сверить заголовки и время.");
+                : "Откройте кандидата, чтобы сверить заголовки и время.") +
+            (result.fallback is null ? "" : " Индекс Message-ID не дал совпадений, показаны кандидаты по остальным условиям.");
     });
 
     private static string[] Attributes(string response, string name) =>
@@ -494,9 +509,9 @@ public partial class MainWindow : Window
             using (var stream = temporary.Create(FileMode.CreateNew, FileSystemRights.FullControl,
                 FileShare.None, 16384, FileOptions.None, security))
                 stream.Write(data);
-            temporary.MoveTo(path, overwrite: true);
+            File.Move(temporary.FullName, path, overwrite: true);
         }
-        finally { if (temporary.Exists && temporary.FullName != path) temporary.Delete(); }
+        finally { File.Delete(temporary.FullName); }
     }
 
     private void OpenDiagnostics(object sender, RoutedEventArgs e)

@@ -24,6 +24,7 @@ public sealed class Transport : IDisposable
     private bool disposed;
     public string Fingerprint { get; private set; } = "";
     public string HostKeyAlgorithm { get; private set; } = "";
+    public bool IsConnected => !disposed && ssh.IsConnected;
 
     public Transport(Profile profile, string passphrase, Func<string, string, bool> trust, string? sudoPassword = null)
     {
@@ -235,18 +236,26 @@ public sealed class Transport : IDisposable
     {
         var selected = patterns.ToHashSet(StringComparer.Ordinal);
         if (!selected.IsSubsetOf(DefaultPatterns)) throw new ArgumentException("Недопустимый источник журналов.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        var entries = 0;
         var files = new List<RemoteLog>();
         var warnings = new List<string>();
         foreach (var group in selected.GroupBy(p => p[..p.LastIndexOf('/')]))
         {
             try
             {
-                await foreach (var file in sftp.ListDirectoryAsync(group.Key, token))
+                await foreach (var file in sftp.ListDirectoryAsync(group.Key, deadline.Token))
                 {
+                    if (++entries > 4000)
+                    {
+                        warnings.Add("Достигнут лимит просмотра каталогов.");
+                        return (files, warnings);
+                    }
                     if (!file.IsRegularFile || file.IsSymbolicLink || !group.Any(p => IsLogName(p, file.Name))) continue;
                     try
                     {
-                        using var stream = await sftp.OpenAsync(file.FullName, FileMode.Open, FileAccess.Read, token);
+                        using var stream = await sftp.OpenAsync(file.FullName, FileMode.Open, FileAccess.Read, deadline.Token);
                         files.Add(new(file.FullName, file.LastWriteTimeUtc, file.Length));
                     }
                     catch (SshException) { warnings.Add("Нет доступа к " + file.FullName); }
@@ -256,6 +265,11 @@ public sealed class Transport : IDisposable
                         return (files, warnings);
                     }
                 }
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                warnings.Add("Истекло время проверки каталогов.");
+                return (files, warnings);
             }
             catch (Exception e) when (e is SshException or InvalidOperationException)
             { warnings.Add("Каталог недоступен: " + group.Key); }

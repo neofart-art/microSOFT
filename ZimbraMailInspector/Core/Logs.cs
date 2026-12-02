@@ -103,6 +103,22 @@ public static partial class Logs
         }
     }
 
+    public static ScanResult Combine(ScanResult previous, ScanResult current)
+    {
+        const int maxRetained = 30000;
+        var warnings = previous.Warnings.Concat(current.Warnings).ToHashSet();
+        var events = previous.Events.Concat(current.Events)
+            .GroupBy(e => (e.Time, e.Host, e.Raw))
+            .OrderBy(group => group.Key.Time).Take(maxRetained + 1)
+            .Select(group => group.First() with
+            { Sources = group.SelectMany(e => e.Sources).Distinct().ToArray() }).ToArray();
+        if (events.Length > maxRetained) warnings.Add("Цепочки ограничены 30 000 объединённых записей.");
+        var first = new[] { previous.First, current.First }.Min();
+        var last = new[] { previous.Last, current.Last }.Max();
+        return new(events.Take(maxRetained).ToArray(), warnings.Order().ToArray(),
+            previous.ReadFiles + current.ReadFiles, current.NextFile, first, last);
+    }
+
     public static async Task<ScanResult> ScanAsync(IEnumerable<RemoteLog> logs,
         Func<RemoteLog, CancellationToken, Task<Stream>> open, SearchOptions query, TimeZoneInfo zone,
         IEnumerable<string> initialWarnings, Action<int> progress, CancellationToken token,
@@ -119,7 +135,6 @@ public static partial class Logs
         var warnings = initialWarnings.ToHashSet();
         if (query.Subject.Length > 0 && !query.Raw)
             warnings.Add("Тема ищется во вкладке ящика. В журналах она может отсутствовать.");
-        if (query.SkipFiles > 0) warnings.Add("Продолжение поиска: предыдущие файлы не входят в этот результат.");
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(90));
         var events = new Dictionary<(DateTimeOffset, string, string), LogEvent>();
@@ -190,6 +205,7 @@ public static partial class Logs
                 {
                     warnings.Add("Достигнут лимит событий (30 000).");
                     next = index + 1 < candidates.Length ? index + 1 : 0;
+                    progress(++read);
                     break;
                 }
 
