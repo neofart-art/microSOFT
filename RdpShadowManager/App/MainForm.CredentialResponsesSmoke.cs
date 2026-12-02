@@ -13,7 +13,7 @@ internal sealed partial class MainForm
             Code=0, Completed=true, Verified=true, OperationId=r.OperationId, User=r.Domain+"\\"+r.User, SessionId=r.SessionId,
             Sid="S-1-5-21-1-2-3-1001", MachineId="REMOTE-MACHINE", CredentialLogon="fixture-logon", CredentialEntries=entries
         };
-        var request = new MaintenanceRequest("CredentialsInspect","fixture.invalid","LOCAL-MACHINE",41,"employee","FIXTURE",OperationId=Guid.NewGuid().ToString());
+        var request = new MaintenanceRequest("CredentialsInspect","fixture.invalid","LOCAL-MACHINE",41,"employee","FIXTURE",OperationId:Guid.NewGuid().ToString());
         Check(CredentialResponses.Inspect(request,Reply(request),0,service).Length == 0, "4 entries + valid context + service stderr must pass");
         var recovered=Reply(request);
         recovered.CredentialDiagnostics=[new() { Stage="context", Code=5, Detail="Initial Explorer handle access denied" }, new() { Stage="context", Code=0, Detail="Existing privilege acquired; access confirmed" }];
