@@ -69,16 +69,27 @@ class Fixture(paramiko.ServerInterface):
 
     def send_response(self, channel, command):
         args = shlex.split(command.decode("utf-8"))
-        assert args[:4] == ["/usr/bin/timeout", "-k", "2s", "25s"]
+        assert args[:3] == ["/usr/bin/timeout", "-k", "2s"]
+        assert args[3] in ("25s", "120s")
         args = args[4:]
-        if args[:2] == ["/usr/bin/sudo", "-S"]:
-            assert args[2:7] == ["-p", "", "-u", "zimbra", "--"]
-            channel.settimeout(3)
-            assert channel.makefile("rb").readline() == b"fixture-sudo\n"
-            args = args[7:]
-        elif args[:2] == ["/usr/bin/sudo", "-n"]:
-            assert args[2:5] == ["-u", "zimbra", "--"]
-            args = args[5:]
+        if args and args[0] == "/usr/bin/sudo":
+            args = args[1:]
+            if args[0] == "-S":
+                assert args[1:3] == ["-p", ""]
+                channel.settimeout(3)
+                password = channel.makefile("rb").readline()
+                if password != b"fixture-sudo\n":
+                    channel.sendall_stderr(b"sudo: incorrect password")
+                    channel.send_exit_status(1)
+                    return
+                args = args[3:]
+            else:
+                assert args[0] == "-n"
+                args = args[1:]
+            if args[0] == "-k":
+                args = args[1:]
+            assert args[0] == "-u" and args[1] in ("root", "zimbra") and args[2] == "--"
+            args = args[3:]
         status, stdout, stderr = 0, "", ""
         if args == ["hostname", "-f"]:
             stdout = "fixture\n"
@@ -86,8 +97,19 @@ class Fixture(paramiko.ServerInterface):
             stdout = "Linux fixture\n"
         elif args == ["/opt/zimbra/bin/zmmailbox", "help"]:
             stdout = "fixture commands\n"
-        elif args == ["/opt/zimbra/bin/zmprov", "-l", "gd", "example.invalid"]:
-            status, stderr = 1, "account.NO_SUCH_DOMAIN"
+        elif args == ["/usr/bin/id", "-u"]:
+            stdout = "0\n"
+        elif args == ["/opt/zimbra/bin/zmprov", "-l", "gad"]:
+            stdout = "example.invalid\n"
+        elif args[:1] == ["/usr/bin/find"]:
+            assert args[1] in ("/var/log", "/opt/zimbra/log")
+            assert args[2:] == ["-maxdepth", "1", "-type", "f", "-printf", "%f\\t%T@\\t%s\\n"]
+            stdout = ("maillog\t1767225600.0\t75\n" if args[1] == "/var/log" else
+                      "mailbox.log\t1767225600.0\t75\n")
+        elif args[:1] == ["/usr/bin/dd"]:
+            assert args[1] in ("if=/var/log/maillog", "if=/opt/zimbra/log/mailbox.log")
+            assert args[2:] == ["iflag=nofollow", "status=none"]
+            stdout = "Jan  1 00:00:00 fixture postfix/qmgr[1]: FIX1: from=<test@example.invalid>\n"
         elif args == ["/opt/zimbra/common/sbin/postqueue", "-p"]:
             stdout = "Mail queue is empty\n"
         elif args[:3] == ["/opt/zimbra/bin/zmprov", "-l", "ga"]:

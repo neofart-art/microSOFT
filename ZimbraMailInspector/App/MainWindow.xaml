@@ -27,8 +27,9 @@
             <WrapPanel Margin="0,0,0,6" VerticalAlignment="Center">
                 <TextBox x:Name="KeyPath" Width="230" ToolTip="Путь к приватному ключу"/>
                 <Button Content="Выбрать ключ…" Click="ChooseKey"/>
-                <PasswordBox x:Name="Passphrase" Width="140" ToolTip="Пароль приватного ключа"/>
-                <PasswordBox x:Name="SudoPassword" Width="140" ToolTip="Пароль sudo при необходимости"/><Button x:Name="ConnectButton" Content="Подключиться" Click="Connect"/>
+                <StackPanel><TextBlock Text="Пароль SSH-ключа"/><PasswordBox x:Name="Passphrase" Width="140"/></StackPanel>
+                <StackPanel><TextBlock Text="Пароль sudo"/><PasswordBox x:Name="SudoPassword" Width="140"/></StackPanel><Button x:Name="ConnectButton" Content="Подключиться" Click="Connect"/>
+                <Button Content="Повысить права через sudo" Click="Elevate"/>
                 <Button Content="Отключиться" Click="Disconnect"/>
                 <Button Content="Отменить операцию" Click="Cancel"/>
             </WrapPanel>

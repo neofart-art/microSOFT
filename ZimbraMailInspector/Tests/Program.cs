@@ -143,6 +143,19 @@ if (args is ["ssh", var keyPath, var portText])
     using var verified = new Transport(profile with { Fingerprint = pin }, "fixture-passphrase",
         (_, _) => throw new Exception("Already pinned."), "fixture-sudo");
     Check((await verified.ConnectAsync(_ => { }, default)).Mailbox, "SSH reconnect with pin and sudo password on stdin");
+    await Reject<IOException>(() => verified.ElevateAsync("wrong-password", default), "sudo wrong password", "Sudo");
+    Check(!verified.IsElevated, "failed elevation does not enable privileged log access");
+    var elevated = await verified.ElevateAsync("fixture-sudo", default);
+    Check(verified.IsElevated && elevated.Mailbox && elevated.Directory && elevated.Queue, "sudo elevation refreshes capabilities");
+    var (protectedLogs, _) = await verified.LogsAsync(Transport.DefaultPatterns, default);
+    Check(protectedLogs.Any(log => log.Path == "/var/log/maillog") &&
+        protectedLogs.Any(log => log.Path == "/opt/zimbra/log/mailbox.log"), "sudo lists protected logs");
+    using (var stream = await verified.OpenLogAsync(protectedLogs[0], default))
+        Check((await new StreamReader(stream).ReadToEndAsync()).Contains("postfix"), "sudo streams protected log");
+    await Reject<ArgumentException>(() => verified.OpenLogAsync(new RemoteLog("/etc/shadow", DateTime.UtcNow, 1), default),
+        "sudo rejects arbitrary paths");
+    await Reject<IOException>(() => verified.ElevateAsync("wrong-password", default), "failed retry restores verified credentials", "Sudo");
+    Check(verified.IsElevated && (await verified.QueueAsync(default)).Contains("empty"), "previous sudo session remains usable");
     using var mismatch = new Transport(profile with { Fingerprint = "SHA256:wrong" }, "fixture-passphrase", (_, _) => true);
     await Reject<IOException>(() => mismatch.ConnectAsync(_ => { }, default), "SSH host-key mismatch", "SSH-сервера");
 }

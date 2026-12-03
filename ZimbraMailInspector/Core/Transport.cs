@@ -24,6 +24,7 @@ public sealed class Transport : IDisposable
     private bool disposed;
     public string Fingerprint { get; private set; } = "";
     public string HostKeyAlgorithm { get; private set; } = "";
+    public bool IsElevated { get; private set; }
     public bool IsConnected => !disposed && ssh.IsConnected;
 
     public Transport(Profile profile, string passphrase, Func<string, string, bool> trust, string? sudoPassword = null)
@@ -78,10 +79,41 @@ public sealed class Transport : IDisposable
         catch (Exception) when (hostRejected) { throw new IOException("Ключ SFTP-сервера изменился."); }
         catch (SshException) when (!token.IsCancellationRequested) { progress("SFTP недоступен."); }
         var mailbox = await ProbeAsync(Zimbra("/opt/zimbra/bin/zmmailbox") + " help", token);
-        var directory = await ProbeAsync(Zimbra("/opt/zimbra/bin/zmprov") + " -l gd example.invalid", token, "NO_SUCH_DOMAIN");
+        var directory = await ProbeAsync(Zimbra("/opt/zimbra/bin/zmprov") + " -l gad", token);
         var queue = await ProbeAsync(QueueCommand, token);
         return new(host, os, mailbox, directory, queue);
     }
+
+    public async Task<Capabilities> ElevateAsync(string password, CancellationToken token)
+    {
+        if (!IsConnected) throw new InvalidOperationException("Сначала подключитесь по SSH.");
+        if (password.Any(char.IsControl)) throw new ArgumentException("Недопустимый символ в пароле sudo.");
+        var previous = sudoPassword;
+        sudoPassword = password.Length == 0 ? null : password;
+        try
+        {
+            // -k prevents a cached sudo timestamp from accepting an incorrect password.
+            var uid = await RunAsync(Sudo("root", "/usr/bin/id -u", fresh: true), token);
+            if (uid.Trim() != "0") throw new IOException("Sudo не подтвердил права root.");
+            IsElevated = true;
+        }
+        catch { sudoPassword = previous; throw; }
+        return await CheckCapabilitiesAsync(token);
+    }
+
+    public async Task<Capabilities> CheckCapabilitiesAsync(CancellationToken token)
+    {
+        var host = (await RunAsync("hostname -f", token)).Trim();
+        var os = (await RunAsync("uname -sr", token)).Trim();
+        return new(host, os,
+            await ProbeAsync(Zimbra("/opt/zimbra/bin/zmmailbox") + " help", token),
+            await ProbeAsync(Zimbra("/opt/zimbra/bin/zmprov") + " -l gad", token),
+            await ProbeAsync(QueueCommand, token));
+    }
+
+    private string Sudo(string user, string command, bool fresh = false) =>
+        (sudoPassword is null ? "/usr/bin/sudo -n " : "/usr/bin/sudo -S -p '' ") +
+        (fresh ? "-k " : "") + "-u " + user + " -- " + command;
 
     private async Task<bool> ProbeAsync(string command, CancellationToken token, string? expectedError = null)
     {
@@ -90,8 +122,7 @@ public sealed class Transport : IDisposable
     }
 
     private string Zimbra(string executable) => profile.User == "zimbra"
-        ? executable : (sudoPassword is null ? "/usr/bin/sudo -n -u zimbra -- " :
-            "/usr/bin/sudo -S -p '' -u zimbra -- ") + executable;
+        ? executable : Sudo("zimbra", executable);
 
     private string QueueCommand => Zimbra("/opt/zimbra/common/sbin/postqueue") + " -p";
     public Task<string> QueueAsync(CancellationToken token) => RunAsync(QueueCommand, token);
@@ -236,6 +267,7 @@ public sealed class Transport : IDisposable
     {
         var selected = patterns.ToHashSet(StringComparer.Ordinal);
         if (!selected.IsSubsetOf(DefaultPatterns)) throw new ArgumentException("Недопустимый источник журналов.");
+        if (IsElevated) return await PrivilegedLogsAsync(selected, token);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(30));
         var entries = 0;
@@ -280,6 +312,32 @@ public sealed class Transport : IDisposable
         return (files, warnings);
     }
 
+    private async Task<(List<RemoteLog> Files, List<string> Warnings)> PrivilegedLogsAsync(
+        HashSet<string> selected, CancellationToken token)
+    {
+        var files = new List<RemoteLog>();
+        var warnings = new List<string>();
+        foreach (var directory in selected.Select(p => p[..p.LastIndexOf('/')]).Distinct())
+        {
+            // Fixed directories; find does not follow symlinks. Only approved names are exposed.
+            var listing = await RunAsync(Sudo("root", "/usr/bin/find " + Quote(directory) +
+                " -maxdepth 1 -type f -printf '%f\\t%T@\\t%s\\n'"), token);
+            foreach (var line in listing.Split('\n'))
+            {
+                var fields = line.Split('\t');
+                if (fields.Length != 3 || !selected.Any(p => p.StartsWith(directory + "/", StringComparison.Ordinal) && IsLogName(p, fields[0]))) continue;
+                if (!double.TryParse(fields[1], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var seconds) ||
+                    !long.TryParse(fields[2], out var size)) continue;
+                files.Add(new(directory + "/" + fields[0], DateTime.UnixEpoch.AddSeconds(seconds), size));
+                if (files.Count >= 250) { warnings.Add("Достигнут лимит списка журналов (250 файлов)."); return (files, warnings); }
+            }
+        }
+        foreach (var pattern in selected)
+            if (!files.Any(f => f.Path.StartsWith(pattern[..^1], StringComparison.Ordinal)))
+                warnings.Add("Нет доступных файлов: " + pattern);
+        return (files, warnings);
+    }
+
     private static bool IsLogName(string pattern, string name)
     {
         var stem = pattern[(pattern.LastIndexOf('/') + 1)..^1];
@@ -293,7 +351,68 @@ public sealed class Transport : IDisposable
             Path.GetDirectoryName(log.Path)?.Replace('\\', '/') == pattern[..pattern.LastIndexOf('/')] &&
             IsLogName(pattern, Path.GetFileName(log.Path))))
             throw new ArgumentException("Недопустимый путь к журналу.");
+        if (IsElevated)
+        {
+            // GNU dd refuses symlinks, including a file replaced after listing.
+            var command = Sudo("root", "/usr/bin/dd " + Quote("if=" + log.Path) + " iflag=nofollow status=none");
+            var remote = ssh.CreateCommand("/usr/bin/timeout -k 2s 120s " + command);
+            var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(125));
+            var execution = remote.ExecuteAsync(deadline.Token);
+            try
+            {
+                if (sudoPassword is { } password)
+                {
+                    var bytes = Encoding.UTF8.GetBytes(password + "\n");
+                    try { using var input = remote.CreateInputStream(); await input.WriteAsync(bytes, deadline.Token); }
+                    finally { CryptographicOperations.ZeroMemory(bytes); }
+                }
+                return new CommandLogStream(remote, execution, deadline);
+            }
+            catch { deadline.Cancel(); try { await execution; } catch { } remote.Dispose(); deadline.Dispose(); throw; }
+        }
         return await sftp.OpenAsync(log.Path, FileMode.Open, FileAccess.Read, token);
+    }
+
+    private sealed class CommandLogStream(SshCommand command, Task execution, CancellationTokenSource deadline) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) =>
+            ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
+            ReadAsync(buffer.AsMemory(offset, count), token).AsTask();
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.Length == 0) return 0;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
+            var count = await command.OutputStream.ReadAsync(buffer, linked.Token);
+            if (count == 0)
+            {
+                await execution;
+                if (command.ExitStatus != 0) throw new IOException("Не удалось прочитать журнал через sudo; код " + command.ExitStatus + ".");
+            }
+            return count;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                deadline.Cancel();
+                // Observe completion even when the caller stopped at its scan limit.
+                _ = execution.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
+                command.Dispose();
+                deadline.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     public void Dispose()

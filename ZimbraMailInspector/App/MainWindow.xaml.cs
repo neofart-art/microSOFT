@@ -191,6 +191,37 @@ public partial class MainWindow : Window
         }
     });
 
+    private async void Elevate(object sender, RoutedEventArgs e) => await Operate("Проверка sudo", async token =>
+    {
+        var session = transport ?? throw new InvalidOperationException("Сначала подключитесь по SSH.");
+        var password = SudoPassword.Password;
+        SudoPassword.Clear();
+        try
+        {
+            var result = await Task.Run(async () =>
+            {
+                var access = await session.ElevateAsync(password, token);
+                var logs = await session.LogsAsync(Transport.DefaultPatterns, token);
+                return (access, logs);
+            }, token);
+            capabilities = result.access;
+            // Invalidate prior source lists so searches use the newly verified access.
+            searchFiles = logFiles = null;
+            searchNext = logNext = 0;
+            accumulatedSearch = null;
+            ConnectionState.Text = $"{result.access.Host} · SSH подключён · sudo подтверждён";
+            Status.Text = $"Журналы: {result.logs.Files.Count}. Ящики: {Yes(result.access.Mailbox)}. " +
+                $"Каталог: {Yes(result.access.Directory)}. Очередь: {Yes(result.access.Queue)}. " +
+                string.Join(" ", result.logs.Warnings);
+        }
+        finally
+        {
+            password = "";
+            if (session.IsElevated)
+                ConnectionState.Text = "SSH подключён · sudo подтверждён";
+        }
+    });
+
     private static string Yes(bool value) => value ? "доступно" : "недоступно";
     private void Cancel(object sender, RoutedEventArgs e) => active?.Cancel();
     private void Disconnect(object sender, RoutedEventArgs e)
