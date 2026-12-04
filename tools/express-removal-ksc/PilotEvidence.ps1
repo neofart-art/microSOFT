@@ -70,14 +70,24 @@ function Read-PilotBaseline([string]$Path) {
 }
 
 function Get-PilotVerification($Snapshot, $Baseline) {
-    $corporate = Get-PilotInstallation $Snapshot $Baseline.ProductCode 'Corporate'
+    try { $corporate = Get-PilotInstallation $Snapshot $Baseline.ProductCode 'Corporate' }
+    catch {
+        return [pscustomobject]@{
+            RegistrationMatches = $false; ExecutableMatches = $null
+            ConfigurationMatches = $null; BackupMatches = $null
+        }
+    }
     $config = Join-Path $corporate.Root 'AppConfig.ini'
     $backup = Join-Path $Baseline.Directory 'Corporate-AppConfig.ini'
+    try { $configMatches = $Baseline.ConfigSha256 -eq (Get-PilotFileHash $config) }
+    catch { $configMatches = $false }
+    try { $backupMatches = $Baseline.ConfigSha256 -eq (Get-PilotFileHash $backup) }
+    catch { $backupMatches = $false }
     [pscustomobject]@{
         RegistrationMatches = $Baseline.Registration -eq $corporate.Id -and $Baseline.CacheSha256 -eq $corporate.CacheHash
         ExecutableMatches = $Baseline.ExeSha256 -eq $corporate.AppHash
-        ConfigurationMatches = $Baseline.ConfigSha256 -eq (Get-PilotFileHash $config)
-        BackupMatches = $Baseline.ConfigSha256 -eq (Get-PilotFileHash $backup)
+        ConfigurationMatches = $configMatches
+        BackupMatches = $backupMatches
         PublicStillRegistered = @($Snapshot.Items | Where-Object { $_.Edition -eq 'Public' -and $_.Type -eq 'MSI' }).Count -gt 0
     }
 }

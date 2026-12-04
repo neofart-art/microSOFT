@@ -1,8 +1,11 @@
 Проверки пакета eXpress Removal
 Дата 04.12.2026
-Среда Debian Linux, PowerShell 7.4.19
-Проверки используют заглушки. Реальные деинсталляторы не запускались.
-PowerShell 5.1 на Windows, реестр, ACL блокировки, Windows Installer, BAT и KSC не проверены в их штатной среде.
+Локальная среда Debian Linux, PowerShell 7.4.19. Результаты заглушек приведены ниже.
+Windows PowerShell 5.1 и штатный аудит Windows проверяются в GitHub Actions на windows-2022.
+Первый успешный прогон Windows на 0a62a3f:
+https://github.com/neofart-art/microSOFT/actions/runs/47334686746
+Штатный аудит прочитал оба машинных представления реестра без запуска деинсталляторов.
+Поведение штатного MSI eXpress при удалении на M-TRUSHKINNEW, ACL на целевом ПК и реальный KSC ещё не проверены.
 
 PASS Public 1.0
 PASS Public 3.76.62
@@ -80,6 +83,9 @@ PASS Identity without a package profile eXpress Corporate 3.75.99
 PASS Identity without a package profile eXpress_Corporate 3.76.0
 PASS File company mismatch blocks edition
 PASS Conflicting installed and binary editions skipped
+PASS Known INI component with corroborated path passes narrow proof
+PASS Unreviewed Registry resource blocks pilot
+PASS Duplicate or missing INI key blocks pilot
 PASS No InstallLocation needed with a registered component key file
 PASS Reports the file that anchors the registered component
 PASS Reports owning MSI component GUID
@@ -111,4 +117,4 @@ PASS Parse Prepare-ExpressPilot.ps1
 PASS Parse Remove-Express.ps1
 PASS Parse SharedComponentEvidence.ps1
 PASS Parse Test-Express.ps1
-TOTAL 107 passed.
+TOTAL 110 passed.

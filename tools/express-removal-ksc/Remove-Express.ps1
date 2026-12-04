@@ -177,7 +177,7 @@ try {
             $currentState = Get-ExpressInventory $installer $sid 'Machine' $false
             $verified = Get-PilotVerification $currentState $baseline
             $mismatches = @('RegistrationMatches','ExecutableMatches','ConfigurationMatches','BackupMatches' |
-                Where-Object { !$verified.$_ })
+                Where-Object { $null -ne $verified.$_ -and !$verified.$_ })
             if (!$mismatches.Count) { return 'CorporateUnchanged' }
             return ('CorporateMismatch:' + ($mismatches -join '|'))
         } catch { return ('CorporateVerificationUnavailable:' + $_.Exception.GetType().Name) }

@@ -27,6 +27,11 @@ try {
     if ($PSCmdlet.ParameterSetName -eq 'Verify') {
         $baseline = Read-PilotBaseline $VerifyPilotDirectory
         $result = Get-PilotVerification $snapshot $baseline
+        if ($baseline.PublicProductCode) {
+            $result | Add-Member -NotePropertyName PublicProductState -NotePropertyValue (
+                Get-MsiProperty $installer 'ProductState' $baseline.PublicProductCode
+            )
+        }
         $result
         if (!$result.RegistrationMatches -or !$result.ExecutableMatches -or
             !$result.ConfigurationMatches -or !$result.BackupMatches) { throw 'Corporate evidence changed.' }

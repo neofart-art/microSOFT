@@ -129,6 +129,25 @@ $recognized.FileCompany = 'Unlimited Technology LLC'
 $recognized.FileProduct = 'eXpress'
 Assert-Equal (Get-ExpressIdentity $recognized).Issue ConflictingEdition 'Conflicting installed and binary editions skipped'
 
+$iniFixture = [pscustomobject]@{
+    ApplicationFolderStatus = 'Corroborated'; ApplicationFolder = $PSScriptRoot; TransformsPresent = $false
+    Errors = @(); OtherComponentTables = @(); RemoveIniFile = @{ Status = 'TableAbsent' }
+    Component = @{ Name = 'AddLineTo_AppConfig.ini'; Directory = 'APPLICATIONFOLDER'; Attributes = 256 }
+    IniTargets = @((Join-Path $PSScriptRoot 'AppConfig.ini'))
+    IniSequence = @(@{ Action = 'RemoveIniValues' }, @{ Action = 'WriteIniValues' })
+    IniFile = @{ Status = 'Read'; Rows = @(
+        foreach ($key in 'AutoLaunchCts','AutoUpdate','StartMinimized','Update','Vdi') {
+            [pscustomobject]@{ Key = $key; Section = 'AppConfig'; Action = '0'; DirProperty = 'APPLICATIONFOLDER' }
+        }
+    ) }
+}
+Assert-Equal (Test-PilotIniEvidence $iniFixture $PSScriptRoot) $true 'Known INI component with corroborated path passes narrow proof'
+$iniFixture.OtherComponentTables = @('Registry')
+Assert-Equal (Test-PilotIniEvidence $iniFixture $PSScriptRoot) $false 'Unreviewed Registry resource blocks pilot'
+$iniFixture.OtherComponentTables = @()
+$iniFixture.IniFile.Rows[0].Key = 'Update'
+Assert-Equal (Test-PilotIniEvidence $iniFixture $PSScriptRoot) $false 'Duplicate or missing INI key blocks pilot'
+
 # Isolate Windows file paths for these tests so the same fixtures run on Windows PowerShell 5.1 and Linux.
 & {
     function Get-SafeLocalPath([string]$Path) {

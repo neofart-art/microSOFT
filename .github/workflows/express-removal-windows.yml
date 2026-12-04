@@ -26,6 +26,20 @@ jobs:
             throw 'Windows PowerShell 5.1 required'
           }
           .\Test-Express.ps1
+      - name: Verify native file identity for the pilot INI check
+        run: |
+          . .\Inventory.ps1
+          . .\PilotEvidence.ps1
+          $ini = Join-Path $env:RUNNER_TEMP 'Shared setting.ini'
+          $other = Join-Path $env:RUNNER_TEMP 'Different setting.ini'
+          $aliasPath = Join-Path $env:RUNNER_TEMP 'Hard link setting.ini'
+          Set-Content -LiteralPath $ini -Value 'test'
+          Set-Content -LiteralPath $other -Value 'test'
+          $null = New-Item -ItemType HardLink -Path $aliasPath -Value $ini
+          $originalId = Get-PilotFileId $ini
+          if ($originalId -ne (Get-PilotFileId $aliasPath) -or $originalId -eq (Get-PilotFileId $other)) {
+            throw 'Unexpected native filesystem identity'
+          }
       - name: Smoke-test native Windows inventory in audit mode
         run: |
           $logPath = Join-Path $env:RUNNER_TEMP 'express-audit'
