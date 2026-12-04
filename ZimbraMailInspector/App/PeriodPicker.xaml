@@ -1,4 +1,4 @@
-<UserControl x:Class="ZimbraInspector.PeriodPicker"
+<UserControl x:Class="ZimbraInspector.PeriodPicker" Language="ru-RU"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
     <StackPanel>

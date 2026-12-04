@@ -80,7 +80,7 @@ public partial class PeriodPicker : UserControl
     {
         try
         {
-            if (invalidDates.Contains(picker) || !DateTime.TryParse(picker.Text, System.Globalization.CultureInfo.CurrentCulture, out var date) ||
+            if (invalidDates.Contains(picker) || !DateTime.TryParse(picker.Text, picker.Language.GetSpecificCulture(), out var date) ||
                 picker.SelectedDate?.Date != date.Date)
                 throw new ArgumentException("Введите корректную дату и время");
             return SearchPeriod.Read(date, time.Text, zone, end);
