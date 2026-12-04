@@ -71,6 +71,56 @@ jobs:
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
             [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
           }
+      - name: Close only the pinned native fixture from the target directory
+        run: |
+          . .\Inventory.ps1
+          . .\TargetProcesses.ps1
+          $targetRoot = Join-Path $env:RUNNER_TEMP 'target app'
+          $otherRoot = Join-Path $env:RUNNER_TEMP 'other app'
+          $null = New-Item -ItemType Directory -Path $targetRoot,$otherRoot
+          $targetExe = Join-Path $targetRoot 'ExpressFixture.exe'
+          $otherExe = Join-Path $otherRoot 'ExpressFixture.exe'
+          Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $targetExe
+          Copy-Item -LiteralPath $targetExe -Destination $otherExe
+          $processes = [Collections.Generic.List[object]]::new()
+          try {
+            foreach ($exe in $targetExe,$otherExe) {
+              $processes.Add((Start-Process -FilePath $exe -ArgumentList '-t','127.0.0.1' -WindowStyle Hidden -PassThru))
+            }
+            $item = @{ Root = $targetRoot; Exe = $targetExe; ResourcePaths = @() }
+            $scan = { Get-ExpressProcessSet $item 'Machine' '' }
+            $entries = @(& $scan)
+            if ($entries.Count -ne 1 -or $entries[0].ProcessId -ne $processes[0].Id -or $entries[0].BlockReason) {
+              throw "Unexpected target process set: $($entries | ConvertTo-Json -Compress)"
+            }
+            $events = [Collections.Generic.List[object]]::new()
+            $reason = Close-ExpressProcessSet $entries $scan {
+              param($entry, $method)
+              Invoke-VerifiedExpressProcessAction $item $entry $method 'Machine' ''
+            } { param($event) $events.Add($event) } $true 1
+            if ($reason -or !$processes[0].WaitForExit(3000) -or $processes[1].HasExited) {
+              throw "Native close failed or affected the other directory: $reason"
+            }
+            if (!@($events | Where-Object Method -eq 'Graceful').Count -or
+                !@($events | Where-Object Method -eq 'Force').Count) { throw 'Expected graceful and forced events for the hidden fixture' }
+          } finally {
+            foreach ($fixture in $processes) {
+              try { if (!$fixture.HasExited) { $fixture.Kill() } } finally { $fixture.Dispose() }
+            }
+          }
+      - name: Initialize a native lock and preserve an existing dirty marker
+        run: |
+          . .\Inventory.ps1
+          . .\OperationLock.ps1
+          $lockRoot = Join-Path $env:RUNNER_TEMP 'Express lock fixture'
+          Initialize-ExpressOperationLock $lockRoot
+          $lockFile = Join-Path $lockRoot 'operation.lock'
+          $bytes = [IO.File]::ReadAllBytes($lockFile)
+          if ($bytes.Length -ne 1 -or $bytes[0] -ne 0) { throw 'Expected a clean new lock' }
+          [IO.File]::WriteAllBytes($lockFile, [byte[]]@(1))
+          Initialize-ExpressOperationLock $lockRoot
+          $bytes = [IO.File]::ReadAllBytes($lockFile)
+          if ($bytes.Length -ne 1 -or $bytes[0] -ne 1) { throw 'Existing marker was reset' }
       - name: Smoke-test native Windows inventory in audit mode
         run: |
           $logPath = Join-Path $env:RUNNER_TEMP 'express-audit'

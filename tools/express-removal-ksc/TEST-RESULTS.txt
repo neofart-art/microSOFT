@@ -5,7 +5,7 @@ Windows PowerShell 5.1 и штатный аудит Windows проверяютс
 Первый успешный прогон Windows на 0a62a3f:
 https://github.com/neofart-art/microSOFT/actions/runs/47334686746
 Штатный аудит прочитал оба машинных представления реестра без запуска деинсталляторов.
-Поведение штатного MSI eXpress при удалении на M-TRUSHKINNEW, ACL на целевом ПК и реальный KSC ещё не проверены.
+Ручное удаление Public 3.67.45.56050 на M-TRUSHKINNEW и сохранение Corporate 3.78.62.63106 подтверждены пользователем на предыдущей версии. Новый режим закрытия через реальный KSC под SYSTEM ещё не проверен.
 
 PASS Public 1.0
 PASS Public 3.76.62
@@ -115,15 +115,34 @@ PASS Pilot does not permit another shared GUID
 PASS Corporate changes stop subsequent operations
 PASS Corporate mismatch reported after launch
 PASS Unregistered or unresolved Corporate blocks removal
+PASS A tray process is Busy without approval to force
+PASS Graceful only never attempts to force
+PASS Tray process exits after explicit force permission
+PASS Process report records the graceful attempt before force
+PASS Restarted process with a recycled PID blocks removal
+PASS A restarted process is never forced
+PASS Unconfirmed process blocks before any closure
+PASS Graceful closure error blocks removal even with force
+PASS Verified closure before uninstall for Public
+PASS Process report survives failed uninstall
+PASS Verified closure before uninstall for Corporate
+PASS Process report survives failed uninstall
+PASS Audit never runs closure callback
+PASS Protected Corporate does not run closure callback
+PASS New shared resource blocks closure before uninstall
+PASS Final process recheck blocks launch
+PASS Failed force blocks uninstall
 PASS Inventory does not assign to the read-only HOME variable
 PASS Parse Get-ExpressSharedComponent.ps1
 PASS Parse Initialize-ExpressLock.ps1
 PASS Parse Inventory.ps1
 PASS Parse MsiEvidence.ps1
+PASS Parse OperationLock.ps1
 PASS Parse PilotEvidence.ps1
 PASS Parse Policy.ps1
 PASS Parse Prepare-ExpressPilot.ps1
 PASS Parse Remove-Express.ps1
 PASS Parse SharedComponentEvidence.ps1
+PASS Parse TargetProcesses.ps1
 PASS Parse Test-Express.ps1
-TOTAL 119 passed.
+TOTAL 138 passed.

@@ -6,6 +6,9 @@ param(
     [string]$LogDirectory,
     [string]$PilotDirectory,
     [ValidateRange(1,3600)] [int]$TimeoutSeconds = 300,
+    [switch]$CloseTargetProcesses,
+    [switch]$ForceCloseTargetProcesses,
+    [ValidateRange(1,300)] [int]$CloseTimeoutSeconds = 30,
     [switch]$Execute,
     [switch]$Diagnostic
 )
@@ -16,19 +19,8 @@ $ErrorActionPreference = 'Stop'
 
 . (Join-Path $PSScriptRoot 'PilotEvidence.ps1')
 
-function Test-ExpressTargetProcess($Item) {
-    $paths = @($Item.Exe, $Item.Uninstaller) | Where-Object { $_ }
-    foreach ($path in $paths) {
-        $name = [IO.Path]::GetFileNameWithoutExtension($path)
-        foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
-            try { $runningPath = $process.Path } catch { $runningPath = $null }
-            if ($runningPath -eq $path) { return 'ExpressProcessRunning' }
-            if (!$runningPath -and (Get-Process -Id $process.Id -ErrorAction SilentlyContinue)) {
-                return 'ExpressProcessIdentityUnavailable'
-            }
-        }
-    }
-}
+. (Join-Path $PSScriptRoot 'TargetProcesses.ps1')
+. (Join-Path $PSScriptRoot 'OperationLock.ps1')
 
 function Set-OperationMarker($Stream, [int]$State) {
     $Stream.Position = 0
@@ -50,6 +42,7 @@ function Write-RunRow($Row) {
     $text = '[{0}] {1} {2} {3} [{4}] {5} / {6} / {7} (code={8}, verify={9}, reboot={10}, error={11}, edition={12}, version={13}, path={14})' -f
         $Row.Time, $Row.Computer, $Row.Kind, $Row.Name, $Row.Owner, $Row.Plan, $Row.Action,
         $Row.Reason, $Row.UninstallerCode, $Row.Verification, $Row.Reboot, $Row.Error, $Row.Edition, $Row.Version, $Row.Path
+    if ($Row.ProcessHandling) { $text += ' processes=' + $Row.ProcessHandling }
     Add-Content -LiteralPath $log -Value $text -Encoding UTF8
 }
 
@@ -73,6 +66,10 @@ function New-RunRow($Kind, $Item, $Result) {
         MsiTransformsPresent = $Item.MsiTransformsPresent; ResourceEvidence = $Item.ResourceEvidence
         ResourceCheck = $Result.ResourceCheck; PilotEvidence = $Item.PilotIssue
         MsiComponentIds = $Item.ComponentIds -join '|'; MsiResourcePaths = $Item.ResourcePaths -join '|'
+        ProcessCloseAttempted = [bool]@($Result.ProcessEvents | Where-Object { $_.Method -in 'Graceful','Force' }).Count
+        ProcessHandling = if ($Result.ProcessEvents -and $Result.ProcessEvents.Count) {
+            ConvertTo-Json -InputObject ($Result.ProcessEvents.ToArray()) -Compress -Depth 3
+        }
     }
 }
 
@@ -81,6 +78,10 @@ $installer = $null
 $identity = $null
 $exitCode = 4
 try {
+    if ($ForceCloseTargetProcesses -and !$CloseTargetProcesses) {
+        Write-Host 'ForceCloseTargetProcesses requires CloseTargetProcesses.'
+        exit 4
+    }
     if ($env:OS -ne 'Windows_NT' -or
         ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess)) {
         throw 'Use native-bitness Windows PowerShell.'
@@ -148,9 +149,11 @@ try {
     }).Count) {
         $lockPath = Join-Path $common 'operation.lock'
         try {
+            if ($Context -eq 'Machine' -and !(Test-Path -LiteralPath $common)) {
+                Initialize-ExpressOperationLock $common
+            }
+            Assert-ExpressLockDirectory $common
             if (!(Test-PlainPath $lockPath $false)) { throw 'Invalid lock file.' }
-            $lockOwner = (Get-Acl -LiteralPath (Split-Path -Parent $lockPath)).GetOwner([Security.Principal.SecurityIdentifier]).Value
-            if ($lockOwner -notin 'S-1-5-32-544','S-1-5-18') { throw 'Untrusted operation lock owner.' }
             $operationLock = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
             if ($operationLock.Length -ne 1 -or $operationLock.ReadByte() -ne 0) { throw 'Unresolved previous operation.' }
         } catch {
@@ -162,15 +165,38 @@ try {
         }
     }
 
-    $running = {
-        param($item)
-        $reason = Test-ExpressTargetProcess $item
-        if (!$reason -and $item.PilotPeerId) {
-            $peer = $snapshot.Items | Where-Object Id -eq $item.PilotPeerId
-            $reason = Test-ExpressTargetProcess $peer
-            if ($reason) { $reason = 'PilotCorporateProcessMustBeClosed' }
+    $pilotProcessBlock = {
+        param($item, $fresh, $record)
+        if (!$item.PilotPeerId) { return }
+        $peer = @($fresh.Items | Where-Object Id -eq $item.PilotPeerId)
+        if ($peer.Count -ne 1) { return 'PilotCorporateProcessIdentityUnavailable' }
+        $entries = @(Get-ExpressProcessSet $peer[0] $Context $sid)
+        if ($entries.Count) {
+            $null = Get-ExpressProcessBlock $entries $record 'PilotCorporateProcessMustBeClosed'
+            return 'PilotCorporateProcessMustBeClosed'
         }
-        $reason
+    }
+    $running = {
+        param($item, $fresh, $record, [bool]$AfterClose)
+        $pilotReason = & $pilotProcessBlock $item $fresh $record
+        if ($pilotReason) { return $pilotReason }
+        $reason = if ($AfterClose) { 'ExpressProcessReappeared' } else { 'ExpressProcessRunning' }
+        Get-ExpressProcessBlock @(Get-ExpressProcessSet $item $Context $sid) $record $reason
+    }
+    $closeProcesses = $null
+    if ($Execute -and $CloseTargetProcesses) {
+        $closeProcesses = {
+            param($item, $fresh, $record)
+            if (!$operationLock) { throw 'Exclusive operation lock unavailable.' }
+            $pilotReason = & $pilotProcessBlock $item $fresh $record
+            if ($pilotReason) { return $pilotReason }
+            $scan = { Get-ExpressProcessSet $item $Context $sid }
+            $act = {
+                param($entry, $method)
+                Invoke-VerifiedExpressProcessAction $item $entry $method $Context $sid
+            }
+            Close-ExpressProcessSet @(& $scan) $scan $act $record ([bool]$ForceCloseTargetProcesses) $CloseTimeoutSeconds
+        }
     }
     $verifyProtected = {
         try {
@@ -248,7 +274,7 @@ try {
         Write-RunRow (New-RunRow 'Run' @{} @{ Action = 'None'; Reason = 'NoCandidatesInScannedRegistry' })
     }
     foreach ($item in $snapshot.Items) {
-        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify $verifyProtected
+        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify $verifyProtected $closeProcesses
         if (!$canExecute -and $Execute -and $result.Plan -eq 'Remove') {
             $result.Action = 'Skipped'
             $result.Reason = 'ExecutionBlocked'

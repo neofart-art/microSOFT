@@ -77,10 +77,28 @@ function Get-ExpressOverlapReason($Item, $Items) {
     return 'SharedOrUnresolvedLocation'
 }
 
+function Get-ExpressRevalidatedItem($Original, $Fresh, [version]$Minimum, $Context, $Sid) {
+    $matches = @($Fresh.Items | Where-Object Id -eq $Original.Id)
+    if ($matches.Count -ne 1 -or $Fresh.Blocked) {
+        return @{ Reason = 'RegistrationChangedOrInventoryIncomplete' }
+    }
+    $item = $matches[0]
+    $plan = Get-ExpressPlan $item $Minimum $Context $Sid
+    if ($plan.Plan -ne 'Remove' -or $item.Fingerprint -ne $Original.Fingerprint -or
+        $item.PilotPeerId -ne $Original.PilotPeerId) {
+        return @{ Reason = 'EvidenceChangedOrRemovalNoLongerAllowed'; Verification = $plan.Reason }
+    }
+    $items = @($Fresh.Items) + @($Fresh.OtherLocations | Where-Object { $_ })
+    if (Test-ExpressOverlap $item $items) {
+        return @{ Reason = Get-ExpressOverlapReason $item $items; ResourceCheck = 'SharedOrUnresolved' }
+    }
+    return @{ Item = $item }
+}
+
 function Invoke-ExpressDecision {
     param($Item, $Snapshot, [version]$Minimum, $Context, $Sid, [bool]$Execute,
           [scriptblock]$Refresh, [scriptblock]$Running, [scriptblock]$Launch, [scriptblock]$Verify,
-          [scriptblock]$VerifyProtected)
+          [scriptblock]$VerifyProtected, [scriptblock]$CloseProcesses)
     $plan = Get-ExpressPlan $Item $Minimum $Context $Sid
     $resourceCheck = 'NotApplicable'
     if ($plan.Plan -eq 'Remove') {
@@ -93,33 +111,33 @@ function Invoke-ExpressDecision {
     $result = [ordered]@{
         Plan = $plan.Plan; Reason = $plan.Reason; Action = 'None'; ResourceCheck = $resourceCheck
         ExitCode = ''; Verification = 'NotRun'; Reboot = 'No'; Error = ''
+        ProcessEvents = [Collections.Generic.List[object]]::new()
     }
     if (!$Execute -or $plan.Plan -ne 'Remove') { return $result }
 
     try {
+        $record = { param($event) $result.ProcessEvents.Add($event) }
         $fresh = & $Refresh
-        $matches = @($fresh.Items | Where-Object Id -eq $Item.Id)
-        if ($matches.Count -ne 1 -or $fresh.Blocked) {
+        $checked = Get-ExpressRevalidatedItem $Item $fresh $Minimum $Context $Sid
+        if (!$checked.Reason -and $CloseProcesses) {
+            $closeReason = & $CloseProcesses $checked.Item $fresh $record
+            if ($closeReason) {
+                $result.Action = 'Busy'
+                $result.Reason = $closeReason
+                return $result
+            }
+            $fresh = & $Refresh
+            $checked = Get-ExpressRevalidatedItem $Item $fresh $Minimum $Context $Sid
+        }
+        if ($checked.Reason) {
             $result.Action = 'Skipped'
-            $result.Reason = 'RegistrationChangedOrInventoryIncomplete'
+            $result.Reason = $checked.Reason
+            if ($checked.Verification) { $result.Verification = $checked.Verification }
+            if ($checked.ResourceCheck) { $result.ResourceCheck = $checked.ResourceCheck }
             return $result
         }
-        $current = $matches[0]
-        $currentPlan = Get-ExpressPlan $current $Minimum $Context $Sid
-        if ($currentPlan.Plan -eq 'Remove' -and
-            (Test-ExpressOverlap $current (@($fresh.Items) + @($fresh.OtherLocations | Where-Object { $_ })))) {
-            $result.Action = 'Skipped'
-            $result.Reason = Get-ExpressOverlapReason $current (@($fresh.Items) + @($fresh.OtherLocations | Where-Object { $_ }))
-            $result.ResourceCheck = 'SharedOrUnresolved'
-            return $result
-        }
-        if ($currentPlan.Plan -ne 'Remove' -or $current.Fingerprint -ne $Item.Fingerprint) {
-            $result.Action = 'Skipped'
-            $result.Reason = 'EvidenceChangedOrRemovalNoLongerAllowed'
-            $result.Verification = $currentPlan.Reason
-            return $result
-        }
-        $runningReason = & $Running $current
+        $current = $checked.Item
+        $runningReason = & $Running $current $fresh $record ([bool]$CloseProcesses)
         if ($runningReason) {
             $result.Action = 'Busy'
             $result.Reason = if ($runningReason -is [string]) { $runningReason } else { 'ExpressProcessRunning' }

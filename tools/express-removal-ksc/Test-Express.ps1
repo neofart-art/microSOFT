@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Policy.ps1')
 . (Join-Path $PSScriptRoot 'Inventory.ps1')
 . (Join-Path $PSScriptRoot 'PilotEvidence.ps1')
+. (Join-Path $PSScriptRoot 'TargetProcesses.ps1')
 
 function Assert-Equal($Actual, $Expected, [string]$Name) {
     if ($Actual -ne $Expected) { throw "$Name expected [$Expected], got [$Actual]" }
@@ -259,6 +260,63 @@ Assert-Equal ((Get-PilotResourceOverlap $publicReport $corporateReport) -like 'C
     $protected.ResourceEvidence = 'MsiFileComponents'
 
 }
+$target = [pscustomobject]@{
+    ProcessId = 101; SessionId = 2; Path = 'C:\Apps\eXpress\eXpress.exe'; StartTicks = 1; BlockReason = ''
+}
+$events = [Collections.Generic.List[object]]::new()
+$recordProcess = { param($event) $events.Add($event) }
+$gracefulNoWindow = { param($entry, $method) 'NoReachableMainWindow' }
+$outcome = Close-ExpressProcessSet @($target) { $target } $gracefulNoWindow $recordProcess $false 0
+Assert-Equal $outcome ExpressGracefulCloseTimedOut 'A tray process is Busy without approval to force'
+Assert-Equal @($events | Where-Object Method -eq 'Force').Count 0 'Graceful only never attempts to force'
+$events.Clear()
+$script:forceTestLive = $true
+$outcome = Close-ExpressProcessSet @($target) { if ($script:forceTestLive) { $target } } {
+    param($entry, $method)
+    if ($method -eq 'Force') { $script:forceTestLive = $false; 'TerminationRequested' }
+    else { 'NoReachableMainWindow' }
+} $recordProcess $true 0
+Assert-Equal $outcome $null 'Tray process exits after explicit force permission'
+Assert-Equal ($events.Method -join ',') 'Graceful,Force,Force' 'Process report records the graceful attempt before force'
+
+$events.Clear()
+$changed = [pscustomobject]@{
+    ProcessId = $target.ProcessId; SessionId = 2; Path = $target.Path; StartTicks = 2; BlockReason = ''
+}
+$outcome = Close-ExpressProcessSet @($target) { $changed } $gracefulNoWindow $recordProcess $true 0
+Assert-Equal $outcome ExpressProcessRestarted 'Restarted process with a recycled PID blocks removal'
+Assert-Equal @($events | Where-Object Method -eq 'Force').Count 0 'A restarted process is never forced'
+$events.Clear()
+$unconfirmed = [pscustomobject]@{ ProcessId = 9; SessionId = 2; BlockReason = 'ExpressProcessPathUnconfirmed' }
+$outcome = Close-ExpressProcessSet @($target,$unconfirmed) {} { throw 'Unexpected action' } $recordProcess $true 0
+Assert-Equal $outcome ExpressProcessPathUnconfirmed 'Unconfirmed process blocks before any closure'
+$outcome = Close-ExpressProcessSet @($target) {} { 'CloseFailed:UnauthorizedAccessException' } $recordProcess $true 0
+Assert-Equal $outcome 'ExpressGracefulClose:CloseFailed:UnauthorizedAccessException' 'Graceful closure error blocks removal even with force'
+
+foreach ($versioned in @((New-ItemFixture Public '3.50'), (New-ItemFixture Corporate '3.75.99'))) {
+    $script:processTrace = [Collections.Generic.List[string]]::new()
+    $refreshTarget = { $script:processTrace.Add('Refresh'); @{ Items = @($versioned) } }
+    $closeTarget = {
+        param($item, $fresh, $record)
+        $script:processTrace.Add('Close')
+        & $record (New-ExpressProcessEvent $target 'Graceful' 'Exited')
+    }
+    $launchTarget = { $script:processTrace.Add('Launch'); @{ Code = 1603 } }
+    $r = Invoke-ExpressDecision $versioned @($versioned) $minimum Machine '' $true $refreshTarget $idle $launchTarget $verifyAbsent $null $closeTarget
+    Assert-Equal ($script:processTrace -join ',') 'Refresh,Close,Refresh,Launch' "Verified closure before uninstall for $($versioned.Edition)"
+    Assert-Equal $r.ProcessEvents[0].Outcome Exited 'Process report survives failed uninstall'
+}
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $false { throw 'Unexpected refresh' } $idle $noLaunch $verifyAbsent $null { throw 'Unexpected close' }
+Assert-Equal $r.ProcessEvents.Count 0 'Audit never runs closure callback'
+$r = Invoke-ExpressDecision $updated @($updated) $minimum Machine '' $true { throw 'Unexpected refresh' } $idle $noLaunch $verifyAbsent $null { throw 'Unexpected close' }
+Assert-Equal $r.Plan Keep 'Protected Corporate does not run closure callback'
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true { @{ Items = @($item,$updated) } } $idle $noLaunch $verifyAbsent $null { throw 'Unexpected close' }
+Assert-Equal $r.Action Skipped 'New shared resource blocks closure before uninstall'
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame { 'ExpressProcessReappeared' } $noLaunch $verifyAbsent $null {}
+Assert-Equal $r.Reason ExpressProcessReappeared 'Final process recheck blocks launch'
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame $idle $noLaunch $verifyAbsent $null { 'ExpressForceCloseTimedOut' }
+Assert-Equal $r.Reason ExpressForceCloseTimedOut 'Failed force blocks uninstall'
+
 $inventoryTokens = $null
 $inventoryErrors = $null
 $inventoryAst = [Management.Automation.Language.Parser]::ParseFile(
