@@ -65,7 +65,7 @@ public partial class MainWindow : Window
         catch (TimeZoneNotFoundException) { Status.Text = "Проверьте часовой пояс сохранённого профиля."; }
     }
 
-    internal void VerifyLayout()
+    internal async Task VerifyLayoutAsync()
     {
         ConnectionSettings.Visibility = Visibility.Collapsed;
         Status.Text = "Поиск не завершён · лимит порции. Продолжение с очередной строки.";
@@ -76,18 +76,24 @@ public partial class MainWindow : Window
             foreach (var index in new[] { 0, 2 })
             {
                 Tabs.SelectedIndex = index;
-                UpdateLayout();
+                await Dispatcher.InvokeAsync(UpdateLayout, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
                 var table = index == 0 ? Traces : MailboxItems;
                 if (table.ActualWidth < 200 || table.ActualHeight < 18)
-                    throw new InvalidOperationException("Недостаточно места для таблицы результатов.");
+                    throw new InvalidOperationException($"Таблица {index} при размере {ActualWidth} × {ActualHeight}: " +
+                        $"{table.ActualWidth} × {table.ActualHeight}.");
             }
         }
-        foreach (var picker in new[] { DeliveryPeriod, MailboxPeriod, LogPeriod })
+        var pickers = new[] { DeliveryPeriod, LogPeriod, MailboxPeriod };
+        for (var index = 0; index < pickers.Length; index++)
         {
+            Tabs.SelectedIndex = index;
+            await Dispatcher.InvokeAsync(UpdateLayout, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+            var picker = pickers[index];
+            picker.SetZone(SearchPeriod.Zone(null));
             picker.SetDays(-1, -1);
             var (start, end) = picker.Read();
             if (start.Offset != TimeSpan.FromHours(3) || end.TimeOfDay != TimeSpan.FromDays(1) - TimeSpan.FromTicks(1))
-                throw new InvalidOperationException("Дата или часовой пояс элемента периода неверны.");
+                throw new InvalidOperationException($"Период для вкладки {index}: {start:O} — {end:O}.");
         }
     }
 

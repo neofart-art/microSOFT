@@ -1,5 +1,5 @@
+using System.IO;
 using System.Windows;
-using System.Windows.Threading;
 
 namespace ZimbraInspector;
 
@@ -11,12 +11,20 @@ public static class Program
         var app = new Application();
         var window = new MainWindow();
         if (args is ["--smoke"])
-            window.ContentRendered += (_, _) => window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,
-                new Action(() =>
+            window.ContentRendered += async (_, _) =>
+            {
+                try
                 {
-                    try { window.VerifyLayout(); app.Shutdown(0); }
-                    catch (Exception e) { Console.Error.WriteLine(e.Message); app.Shutdown(1); }
-                }));
+                    await window.VerifyLayoutAsync();
+                    app.Shutdown(0);
+                }
+                catch (Exception e)
+                {
+                    if (Environment.GetEnvironmentVariable("ZIMBRA_SMOKE_REPORT") is { Length: > 0 } report)
+                        File.WriteAllText(report, e.ToString());
+                    app.Shutdown(1);
+                }
+            };
         return app.Run(window);
     }
 }

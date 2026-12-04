@@ -50,12 +50,16 @@ jobs:
         run: |
           $exe = Get-Item portable/ZimbraMailInspector.exe
           if ($exe.Length -lt 10000000) { throw 'Self-contained executable is missing.' }
+          $env:ZIMBRA_SMOKE_REPORT = Join-Path $env:RUNNER_TEMP 'zimbra-smoke.txt'
           $process = Start-Process $exe.FullName -ArgumentList '--smoke' -PassThru
           if (-not $process.WaitForExit(30000)) {
             $process.Kill()
             throw 'The Windows window did not finish loading.'
           }
-          if ($process.ExitCode -ne 0) { throw "Windows smoke test failed: $($process.ExitCode)" }
+          if ($process.ExitCode -ne 0) {
+            if (Test-Path $env:ZIMBRA_SMOKE_REPORT) { Get-Content $env:ZIMBRA_SMOKE_REPORT }
+            throw "Windows smoke test failed: $($process.ExitCode)"
+          }
           (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant() + '  ZimbraMailInspector.exe' |
             Set-Content portable/SHA256SUMS.txt -Encoding ascii
       - uses: actions/upload-artifact@v6
