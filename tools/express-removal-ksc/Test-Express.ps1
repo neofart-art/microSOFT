@@ -158,6 +158,8 @@ Assert-Equal (Test-MsiFileVersion '3.78.61' '3.78.62.63106') $false 'Conflicting
     $candidate.ResourcePaths = $originalPaths
     $protected.ComponentIds = @($publicId)
     Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Shared GUID blocks removal despite distinct folders'
+    $result = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $false {} $idle $noLaunch $verifyAbsent
+    Assert-Equal $result.Reason "SharedMsiComponent:$publicId" 'Pilot audit reports the blocked shared GUID'
     $protected.ComponentIds = $corporateEvidence.Components
     $protected.ResourceEvidence = 'Unavailable'
     Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Unregistered or unresolved Corporate blocks removal'

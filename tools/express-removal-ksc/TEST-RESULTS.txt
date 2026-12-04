@@ -86,6 +86,7 @@ PASS Audit reports checked distinct MSI resources
 PASS Corporate four-field build is preserved
 PASS File below Corporate root blocks ordinary removal
 PASS Shared GUID blocks removal despite distinct folders
+PASS Pilot audit reports the blocked shared GUID
 PASS Unregistered or unresolved Corporate blocks removal
 PASS Non-file resources require explicit package review
 PASS Inventory does not assign to the read-only HOME variable
@@ -94,6 +95,7 @@ PASS Parse Initialize-ExpressLock.ps1
 PASS Parse Inventory.ps1
 PASS Parse MsiEvidence.ps1
 PASS Parse Policy.ps1
+PASS Parse Prepare-ExpressPilot.ps1
 PASS Parse Remove-Express.ps1
 PASS Parse Test-Express.ps1
-TOTAL 92 passed.
+TOTAL 94 passed.

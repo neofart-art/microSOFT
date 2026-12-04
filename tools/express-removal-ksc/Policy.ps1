@@ -60,6 +60,17 @@ function Test-ExpressOverlap($Item, $Items) {
     return $false
 }
 
+function Get-ExpressOverlapReason($Item, $Items) {
+    $shared = foreach ($other in $Items) {
+        if ($other.Id -ne $Item.Id -and $other.Type -eq 'MSI') {
+            $Item.ComponentIds | Where-Object { $_ -and $_ -in $other.ComponentIds }
+        }
+    }
+    $ids = @($shared | Sort-Object -Unique)
+    if ($ids.Count) { return ('SharedMsiComponent:' + ($ids -join '|')) }
+    return 'SharedOrUnresolvedLocation'
+}
+
 function Invoke-ExpressDecision {
     param($Item, $Snapshot, [version]$Minimum, $Context, $Sid, [bool]$Execute,
           [scriptblock]$Refresh, [scriptblock]$Running, [scriptblock]$Launch, [scriptblock]$Verify)
@@ -68,7 +79,7 @@ function Invoke-ExpressDecision {
     if ($plan.Plan -eq 'Remove') { $resourceCheck = 'NoObservedOverlap' }
     if ($plan.Plan -eq 'Remove' -and (Test-ExpressOverlap $Item $Snapshot)) {
         $resourceCheck = 'SharedOrUnresolved'
-        $plan = @{ Plan = 'Skip'; Reason = 'SharedOrUnresolvedLocation' }
+        $plan = @{ Plan = 'Skip'; Reason = Get-ExpressOverlapReason $Item $Snapshot }
     }
     $result = [ordered]@{
         Plan = $plan.Plan; Reason = $plan.Reason; Action = 'None'; ResourceCheck = $resourceCheck
@@ -89,7 +100,7 @@ function Invoke-ExpressDecision {
         if ($currentPlan.Plan -eq 'Remove' -and
             (Test-ExpressOverlap $current (@($fresh.Items) + @($fresh.OtherLocations | Where-Object { $_ })))) {
             $result.Action = 'Skipped'
-            $result.Reason = 'SharedOrUnresolvedLocation'
+            $result.Reason = Get-ExpressOverlapReason $current (@($fresh.Items) + @($fresh.OtherLocations | Where-Object { $_ }))
             $result.ResourceCheck = 'SharedOrUnresolved'
             return $result
         }
