@@ -39,6 +39,8 @@ public static partial class Logs
     private static readonly CultureInfo English = CultureInfo.InvariantCulture;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly Regex Postfix = new(@"^(?<date>[A-Z][a-z]{2}\s+\d{1,2} \d\d:\d\d:\d\d)\s+(?<host>\S+)\s+(?<component>[^\s:\[]+)(?:\[\d+\])?:\s+(?<text>.*)$");
+    private static readonly Regex IsoSyslog = new(
+        @"^(?<date>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))\s+(?<host>\S+)\s+(?<component>[^\s:\[]+)(?:\[\d+\])?:\s+(?<text>.*)$");
     private static readonly Regex Mailbox = new(@"^(?<date>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[,.]\d+)?)\s+(?<text>.*)$");
     private static readonly Regex NginxError = new(@"^(?<date>\d{4}/\d\d/\d\d \d\d:\d\d:\d\d)\s+(?<text>.*)$");
     private static readonly Regex NginxAccess = new(@"\[(?<date>\d\d/[A-Za-z]{3}/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\]");
@@ -59,7 +61,7 @@ public static partial class Logs
         if (match.Success)
         {
             var date = Regex.Replace(match.Groups["date"].Value, @"\s+", " ");
-            var anchor = previous ?? TimeZoneInfo.ConvertTime(new DateTimeOffset(file.ModifiedUtc, TimeSpan.Zero), zone);
+            var anchor = TimeZoneInfo.ConvertTime(previous ?? new DateTimeOffset(file.ModifiedUtc, TimeSpan.Zero), zone);
             var candidates = Enumerable.Range(Math.Max(1, anchor.Year - 1), 3)
                 .Select(year => DateTime.TryParseExact(year + " " + date, "yyyy MMM d HH:mm:ss", English,
                     DateTimeStyles.None, out var value) ? (DateTime?)value : null)
@@ -71,6 +73,14 @@ public static partial class Logs
             time = InZone(candidates[0]);
             component = match.Groups["component"].Value;
             host = match.Groups["host"].Value;
+            body = match.Groups["text"].Value;
+        }
+        else if ((match = IsoSyslog.Match(line)).Success)
+        {
+            if (!DateTimeOffset.TryParse(match.Groups["date"].Value, English, DateTimeStyles.None, out time))
+                return null;
+            host = match.Groups["host"].Value;
+            component = match.Groups["component"].Value;
             body = match.Groups["text"].Value;
         }
         else if ((match = Mailbox.Match(line)).Success || (match = NginxError.Match(line)).Success)

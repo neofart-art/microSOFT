@@ -115,7 +115,7 @@ public partial class MainWindow : Window
         try
         {
             await work(operation.Token);
-            Log(id, name, "завершено", timer);
+            Log(id, name, operation.IsCancellationRequested ? "отменено" : "завершено", timer);
         }
         catch (OperationCanceledException)
         {
@@ -337,7 +337,7 @@ public partial class MainWindow : Window
             await Task.Run(() => search.ReadAsync(session.OpenLogAsync, zone, progress =>
                 Dispatcher.BeginInvoke(() => Status.Text =
                     $"Поиск выполняется · {(progress.Linking ? "связи" : "совпадения")} · {progress.File}\n" +
-                    $"Прочитано файлов за проходы: {progress.Files} · {progress.Bytes / 1048576d:F1} МиБ · совпавших событий: {progress.Matches}\n{requested}"), token), token);
+                    $"Прочитано файлов за проходы: {progress.Files} · {progress.Bytes / 1048576d:F1} МиБ · кандидатов: {progress.Candidates} · совпавших событий: {progress.Matches}\n{requested}"), token), token);
             if (!search.CanContinue && capabilities?.Queue == true && search.EvidenceCount > 0)
             {
                 try { queue = await Task.Run(() => session.QueueAsync(token), token); }
@@ -355,7 +355,7 @@ public partial class MainWindow : Window
         }
         var traces = await Task.Run(() => search.Results(queue));
         Traces.ItemsSource = traces;
-        var state = cancelled ? "Поиск отменён" : search.CanContinue ? "Поиск не завершён" :
+        var state = cancelled ? "Поиск отменён · поиск не завершён" : search.CanContinue ? "Поиск не завершён" :
             search.ReadErrorCount > 0 ? $"Поиск не завершён · ошибка чтения ({search.ReadErrorCount})" :
             search.Incomplete ? "Поиск не завершён · часть источников недоступна или ограничена" :
             traces.Count == 0 ? "Поиск завершён · совпадений нет в проверенных источниках" : "Поиск завершён";
@@ -364,7 +364,6 @@ public partial class MainWindow : Window
             string.Join(" ", search.Warnings);
         if (!search.CanContinue && traces.Count == 0)
             Status.Text += " Для проверки содержимого выберите «Найти в ящике».";
-        if (cancelled) Log(Guid.NewGuid().ToString("N")[..8], "Проверка доставки", "Поиск отменён");
     });
 
     private async void ReadLogs(object sender, RoutedEventArgs e) => await ReadLogPage(false);
@@ -501,8 +500,7 @@ public partial class MainWindow : Window
                     throw new InvalidOperationException("Несколько целей. Выберите конкретный ящик: " + string.Join(", ", targets));
                 mailbox = targets.FirstOrDefault() ?? mailbox;
             }
-            var dates = " after:" + options.Start.AddDays(-1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture) +
-                " before:" + options.End.AddDays(1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture);
+            var dates = Mail.PeriodFilter(options.Start, options.End);
             var items = await session.SearchMailboxAsync(mailbox, options.Query + dates, offset, token, options.Dumpster, structured: true);
             string? fallback = null;
             if (!next && items.Count == 0 && options.Id.Length > 0)

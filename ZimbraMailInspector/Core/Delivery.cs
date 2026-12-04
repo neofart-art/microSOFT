@@ -122,7 +122,7 @@ public static class Delivery
             var reason = Reason(line);
             if (line.Contains("quarantine:") || line.Contains("quarantine="))
                 terminal = Result("В карантине", "Фильтр записал идентификатор карантина. Проверьте наличие объекта отдельно.");
-            else if (line.Contains("ok, discarded") || line.Contains("discardedoutbound") ||
+            else if (Regex.IsMatch(line, @"(?:\bok,\s*|\bstatus=)discarded\b") || line.Contains("discardedoutbound") ||
                 line.Contains("blocked spam") || line.Contains("blocked banned"))
                 terminal = Result("Отброшено фильтром", "Фильтр остановил доставку. Сверьте причину и действие фильтра.");
             else if (line.Contains("status=bounced") || line.Contains("reject:") &&
@@ -137,7 +137,7 @@ public static class Delivery
                 terminal = Result("Передано следующему серверу", "Следующий SMTP-сервер принял письмо. Проверьте его журналы для подтверждения доставки.");
             else if (line.Contains("status=deferred"))
             {
-                historical = Result("Доставка откладывалась", "Историческая задержка. Проверьте актуальную очередь и последующие попытки.");
+                historical = Result("Доставка отложена", "Историческая задержка. Проверьте актуальную очередь и последующие попытки.");
                 terminal = null;
             }
 
@@ -157,7 +157,7 @@ public static class Delivery
                 return new(recipient, "В очереди", "Текущий вывод postqueue содержит queue ID и получателя. " +
                     historical?.Explanation, queued with { Raw = block, Sources = ["postqueue -p"] });
         }
-        return historical ?? new(recipient, "Принято, дальнейший результат неизвестен",
+        return historical ?? new(recipient, "Дальнейший результат неизвестен",
             "Нет подтверждения конечной доставки. Проверьте архивы или следующий сервер.", relevant.FirstOrDefault());
     }
 
@@ -201,6 +201,9 @@ public static class Delivery
     public static string DescribeLog(LogEvent entry)
     {
         var line = entry.Raw;
+        if (IsQueueTransition(entry) || IsLocalRelay(line) &&
+            line.Contains("status=sent", StringComparison.OrdinalIgnoreCase))
+            return "Промежуточный этап: передача фильтру или повторная постановка в очередь. " + Reason(line.ToLowerInvariant());
         if (line.Contains("invalid message sequence number", StringComparison.OrdinalIgnoreCase))
             return "IMAP отклонил команду. Возможны устаревший порядковый номер или параллельное изменение папки.";
         var operation = Regex.Match(line, @"\b(LOGIN|SELECT|SEARCH|FETCH|COPY|STORE|EXPUNGE|LOGOUT)\b",

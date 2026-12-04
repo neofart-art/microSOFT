@@ -6,11 +6,24 @@ namespace ZimbraInspector;
 
 public partial class PeriodPicker : UserControl
 {
+    private readonly HashSet<DatePicker> invalidDates = [];
     private TimeZoneInfo zone = SearchPeriod.Zone(null);
 
     public PeriodPicker()
     {
         InitializeComponent();
+        foreach (var picker in new[] { StartDate, EndDate })
+        {
+            picker.DateValidationError += (_, e) =>
+            {
+                e.ThrowException = false;
+                invalidDates.Add(picker);
+                picker.BorderBrush = Brushes.Firebrick;
+                Error.Text = "Введите корректную дату и время";
+            };
+            picker.SelectedDateChanged += (_, _) => invalidDates.Remove(picker);
+            picker.PreviewKeyDown += (_, _) => invalidDates.Remove(picker);
+        }
         SetZone(zone, reset: true);
     }
 
@@ -29,6 +42,7 @@ public partial class PeriodPicker : UserControl
     public void SetDays(int beginning, int ending)
     {
         var localToday = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone).Date;
+        invalidDates.Clear();
         StartDate.SelectedDate = localToday.AddDays(beginning);
         EndDate.SelectedDate = localToday.AddDays(ending);
         StartTime.Text = "00:00";
@@ -38,6 +52,7 @@ public partial class PeriodPicker : UserControl
 
     public void CopyFrom(PeriodPicker other)
     {
+        invalidDates.Clear();
         StartDate.SelectedDate = other.StartDate.SelectedDate;
         EndDate.SelectedDate = other.EndDate.SelectedDate;
         StartDate.Text = other.StartDate.Text;
@@ -65,7 +80,7 @@ public partial class PeriodPicker : UserControl
     {
         try
         {
-            if (!DateTime.TryParse(picker.Text, System.Globalization.CultureInfo.CurrentCulture, out var date) ||
+            if (invalidDates.Contains(picker) || !DateTime.TryParse(picker.Text, System.Globalization.CultureInfo.CurrentCulture, out var date) ||
                 picker.SelectedDate?.Date != date.Date)
                 throw new ArgumentException("Введите корректную дату и время");
             return SearchPeriod.Read(date, time.Text, zone, end);

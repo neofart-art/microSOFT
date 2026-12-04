@@ -5,7 +5,7 @@ using Renci.SshNet.Common;
 
 namespace ZimbraInspector;
 
-public sealed record SearchProgress(string File, int Files, long Bytes, int Matches, bool Linking);
+public sealed record SearchProgress(string File, int Files, long Bytes, int Matches, int Candidates, bool Linking);
 public sealed class DeliverySearch : IDisposable
 {
     private const int EvidenceLimit = 30000;
@@ -14,6 +14,7 @@ public sealed class DeliverySearch : IDisposable
     private readonly HashSet<string> sources = new(StringComparer.Ordinal);
     private readonly HashSet<string> warnings;
     private readonly Dictionary<(DateTimeOffset Time, string Host, string Raw), LogEvent> events = [];
+    private readonly HashSet<(string Host, string Id)> candidates = [];
     private readonly HashSet<(string Host, string Id)> queues = [];
     private readonly HashSet<(string Host, string Id)> mailIds = [];
     private int index, line, pass, completedFiles;
@@ -99,7 +100,7 @@ public sealed class DeliverySearch : IDisposable
                     PauseReason = "Лимит объёма, времени или файлов текущей порции.";
                     return;
                 }
-                progress(new(file.Path, completedFiles, totalBytes, SeedCount, pass > 0));
+                progress(new(file.Path, completedFiles, totalBytes, SeedCount, candidates.Count, pass > 0));
                 try
                 {
                     if (input is null)
@@ -164,7 +165,7 @@ public sealed class DeliverySearch : IDisposable
                         deadline.Token.ThrowIfCancellationRequested();
                         if (reportClock.ElapsedMilliseconds >= 350)
                         {
-                            progress(new(file.Path, completedFiles, totalBytes, SeedCount, pass > 0));
+                            progress(new(file.Path, completedFiles, totalBytes, SeedCount, candidates.Count, pass > 0));
                             reportClock.Restart();
                         }
                     }
@@ -205,7 +206,12 @@ public sealed class DeliverySearch : IDisposable
                         }
                         events.Add(key, entry);
                         evidenceCharacters += entry.Raw.Length;
-                        if (seed && pass == 0) SeedCount++;
+                        if (seed && pass == 0)
+                        {
+                            SeedCount++;
+                            candidates.Add((entry.Host, entry.Queue.Length == 0 || entry.Queue == "NOQUEUE"
+                                ? entry.Sources[0] : entry.Queue));
+                        }
                         grew |= AddKeys(entry);
                     }
                 }

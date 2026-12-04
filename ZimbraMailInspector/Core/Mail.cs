@@ -43,6 +43,12 @@ public static partial class Mail
         return string.Join(" ", parts);
     }
 
+    public static string PeriodFilter(DateTimeOffset start, DateTimeOffset end)
+    {
+        // Zimbra's numeric "after" advances the lower boundary by one second.
+        return FormattableString.Invariant($" after:{start.ToUnixTimeMilliseconds() - 1000} before:{end.ToUnixTimeMilliseconds() + 1}");
+    }
+
     public static string Anonymize(string value)
     {
         var replacements = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

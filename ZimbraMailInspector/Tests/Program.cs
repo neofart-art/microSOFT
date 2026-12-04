@@ -91,9 +91,9 @@ Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Recipient.StartsWith("dis
 Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Status == "В карантине" && o.Explanation.Contains("запрещённое")), "BANNED zip and quarantine");
 Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Recipient.StartsWith("cutoff") && o.Status == "Отброшено фильтром"), "spam cutoff");
 Check(timelines.SelectMany(e => e.Outcomes).Where(o => o.Recipient.StartsWith("pass") || o.Recipient.StartsWith("pending"))
-    .All(o => o.Status == "Принято, дальнейший результат неизвестен"), "spam pass and local filter SMTP are not terminal");
+    .All(o => o.Status == "Дальнейший результат неизвестен"), "spam pass and local filter SMTP are not terminal");
 Check(timelines.SelectMany(e => e.Outcomes).Any(o => o.Status == "В очереди"), "current queue and recipient evidence");
-Check(Delivery.Trace(scan, all).SelectMany(e => e.Outcomes).Any(o => o.Status == "Доставка откладывалась"), "historical deferred without current queue");
+Check(Delivery.Trace(scan, all).SelectMany(e => e.Outcomes).Any(o => o.Status == "Доставка отложена"), "historical deferred without current queue");
 var limited = await Logs.ScanAsync([current, rotated], Open, query, zone, ["Недоступный архив"], _ => { }, default, 550);
 Check(limited.NextFile > 0 && limited.Warnings.Count >= 2, "partial coverage and continuation");
 using var canceled = new CancellationTokenSource();
@@ -117,6 +117,9 @@ var from = SearchPeriod.Read(day, "00:00", moscow, false);
 var to = SearchPeriod.Read(day, "23:59", moscow, true);
 Check(from.Offset == TimeSpan.FromHours(3) && to.TimeOfDay == TimeSpan.FromDays(1) - TimeSpan.FromTicks(1),
     "Moscow default and inclusive calendar day");
+Check(Mail.PeriodFilter(from, to) ==
+    $" after:{from.ToUnixTimeMilliseconds() - 1000} before:{to.ToUnixTimeMilliseconds() + 1}",
+    "mailbox filter uses interval boundaries in UTC milliseconds");
 await Reject<ArgumentException>(() => Task.FromResult(SearchPeriod.Read(day, "25:01", moscow, false)),
     "invalid time", "Введите корректную дату и время");
 await Reject<ArgumentException>(() => Task.Run(() => SearchPeriod.Validate(to, from)),
@@ -136,6 +139,7 @@ Dec  1 13:45:21 mail postfix/cleanup[1]: LOCAL123: message-id=<unique@example.in
 Dec  1 13:45:24 mail postfix/cleanup[1]: REMOTE123: message-id=<unique@example.invalid>
 Dec  1 13:45:31 mail postfix/lmtp[1]: LOCAL123: to=<local@example.invalid>, orig_to=<group@example.invalid>, relay=mail[192.0.2.1], status=sent (250 2.1.5 Delivery OK)
 Dec  1 13:45:32 mail postfix/smtp[1]: REMOTE123: to=<external@example.invalid>, orig_to=<group@example.invalid>, relay=mx[192.0.2.2]:25, status=sent (250 accepted)
+Dec  1 13:45:32 mail postfix/smtp[1]: REMOTE123: to=<unknown@example.invalid>, orig_to=<group@example.invalid>, relay=localhost[127.0.0.1]:10024, status=sent (250 accepted)
 Dec  1 13:45:32 mail postfix/qmgr[1]: LOCAL123: removed
 Dec  1 13:47:32 mail postfix/cleanup[1]: LOCAL123: message-id=<unrelated@example.invalid>
 Dec  1 13:47:34 mail postfix/lmtp[1]: LOCAL123: to=<noise@example.invalid>, relay=mail[192.0.2.1], status=sent (250 ok)
@@ -155,6 +159,13 @@ Task<Stream> OpenDelivery(RemoteLog f, CancellationToken _)
     return Task.FromResult<Stream>(new MemoryStream(f == archive ? archiveBytes : plainBytes));
 }
 var deliveryOptions = new SearchOptions(from, to, Sender: "source@example.invalid");
+var isoSource = new RemoteLog("/var/log/zimbra.log", nextDay, 0);
+using var explicitOffset = new DeliverySearch([isoSource], deliveryOptions, []);
+await explicitOffset.ReadAsync((_, _) => Task.FromResult<Stream>(new MemoryStream(Encoding.UTF8.GetBytes(
+    "2026-12-01T10:45:17+00:00 mail postfix/qmgr[1]: EXPLICIT1: from=<source@example.invalid>\n"))),
+    moscow, _ => { }, default);
+Check(explicitOffset.Results().Single().Start is { Hour: 13, Minute: 45, Offset: var isoOffset } &&
+    isoOffset == TimeSpan.FromHours(3), "explicit UTC syslog displayed in Moscow time");
 foreach (var criterion in new[]
 {
     deliveryOptions, deliveryOptions with { Sender = "", Recipient = "group@example.invalid" },
@@ -183,6 +194,8 @@ foreach (var criterion in new[]
         output.Status == "Доставлено локально" && output.SpamEvidence is not null) &&
         found.Outcomes.Any(output => output.Recipient == "external@example.invalid" &&
         output.Status == "Передано следующему серверу") &&
+        found.Outcomes.Any(output => output.Recipient == "unknown@example.invalid" &&
+        output.Status == "Дальнейший результат неизвестен") &&
         found.Outcomes.All(output => output.Recipient != "noise@example.invalid"),
         "branch, orig_to, LMTP plus spam and reused queue ID");
     Check(found.Start?.Offset == TimeSpan.FromHours(3), "delivery results in Moscow time");
