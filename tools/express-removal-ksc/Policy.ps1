@@ -34,11 +34,12 @@ function Test-ExpressOverlap($Item, $Items) {
         $corporatePeer = $other.Edition -eq 'Corporate' -or
             (Test-CorporateLabel $other.Name) -or (Test-CorporateLabel $other.FileProduct) -or
             $other.Exe -like '*\eXpress_Corporate.exe'
-        if ($Item.Type -eq 'MSI' -and $corporatePeer) {
-            if (!$Item.CoexistenceReviewed -or $Item.ResourceEvidence -ne 'MsiFileComponents' -or
+        if ($Item.Type -eq 'MSI' -and ($corporatePeer -or ($other.Type -eq 'MSI' -and $other.PSObject.Properties['Issue']))) {
+            if ($Item.ResourceEvidence -ne 'MsiFileComponents' -or
                 $other.ResourceEvidence -ne 'MsiFileComponents' -or !$other.Root) { return $true }
             foreach ($id in $Item.ComponentIds) {
-                if ($id -in $other.ComponentIds) { return $true }
+                if ($id -in $other.ComponentIds -and
+                    !($Item.PilotPeerId -eq $other.Id -and $id -eq '{4171FB60-FDC5-46CF-A4D8-4AE9CADB4BE9}')) { return $true }
             }
             foreach ($path in $Item.ResourcePaths) {
                 if (!(Test-BelowPath $path $Item.Root) -or (Test-BelowPath $path $other.Root) -or
@@ -61,6 +62,11 @@ function Test-ExpressOverlap($Item, $Items) {
 }
 
 function Get-ExpressOverlapReason($Item, $Items) {
+    foreach ($other in $Items) {
+        if ($other.Id -ne $Item.Id -and @($Item.ResourcePaths | Where-Object { $_ -and $_ -in $other.ResourcePaths }).Count) {
+            return 'SharedMsiResourcePath'
+        }
+    }
     $shared = foreach ($other in $Items) {
         if ($other.Id -ne $Item.Id -and $other.Type -eq 'MSI') {
             $Item.ComponentIds | Where-Object { $_ -and $_ -in $other.ComponentIds }
@@ -73,10 +79,13 @@ function Get-ExpressOverlapReason($Item, $Items) {
 
 function Invoke-ExpressDecision {
     param($Item, $Snapshot, [version]$Minimum, $Context, $Sid, [bool]$Execute,
-          [scriptblock]$Refresh, [scriptblock]$Running, [scriptblock]$Launch, [scriptblock]$Verify)
+          [scriptblock]$Refresh, [scriptblock]$Running, [scriptblock]$Launch, [scriptblock]$Verify,
+          [scriptblock]$VerifyProtected)
     $plan = Get-ExpressPlan $Item $Minimum $Context $Sid
     $resourceCheck = 'NotApplicable'
-    if ($plan.Plan -eq 'Remove') { $resourceCheck = 'NoObservedOverlap' }
+    if ($plan.Plan -eq 'Remove') {
+        $resourceCheck = if ($Item.PilotPeerId) { 'PilotVerifiedDistinctIniTargets' } else { 'NoObservedOverlap' }
+    }
     if ($plan.Plan -eq 'Remove' -and (Test-ExpressOverlap $Item $Snapshot)) {
         $resourceCheck = 'SharedOrUnresolved'
         $plan = @{ Plan = 'Skip'; Reason = Get-ExpressOverlapReason $Item $Snapshot }
@@ -110,9 +119,10 @@ function Invoke-ExpressDecision {
             $result.Verification = $currentPlan.Reason
             return $result
         }
-        if (& $Running) {
+        $runningReason = & $Running $current
+        if ($runningReason) {
             $result.Action = 'Skipped'
-            $result.Reason = 'ExpressProcessRunning'
+            $result.Reason = if ($runningReason -is [string]) { $runningReason } else { 'ExpressProcessRunning' }
             return $result
         }
         $run = & $Launch $current
@@ -122,6 +132,16 @@ function Invoke-ExpressDecision {
             return $result
         }
         $result.ExitCode = $run.Code
+        if ($current.PilotPeerId -and $VerifyProtected) {
+            $protected = & $VerifyProtected
+            if ($protected -ne 'CorporateUnchanged') {
+                $result.Action = 'Error'
+                $result.Reason = 'CorporateVerificationFailed'
+                $result.Verification = $protected
+                return $result
+            }
+            $result.Verification = $protected
+        }
         if ($current.Type -eq 'MSI' -and $run.Code -eq 1618) {
             $result.Action = 'Busy'
             $result.Reason = 'WindowsInstallerBusy'
@@ -136,11 +156,13 @@ function Invoke-ExpressDecision {
             return $result
         }
         $result.Action = 'Indeterminate'
-        $result.Verification = & $Verify $current
+        $verification = & $Verify $current
+        if ($result.Verification -eq 'CorporateUnchanged') { $result.Verification += '|' + $verification }
+        else { $result.Verification = $verification }
         if ($result.Reboot -ne 'No') {
             $result.Action = 'Reboot'
             $result.Reason = 'InstallerReportedReboot'
-        } elseif ($result.Verification -eq 'Absent') {
+        } elseif ($verification -eq 'Absent') {
             $result.Action = 'Removed'
         } else {
             $result.Reason = 'RemovalNotVerified'

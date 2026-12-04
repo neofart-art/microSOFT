@@ -2,6 +2,7 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Policy.ps1')
 . (Join-Path $PSScriptRoot 'Inventory.ps1')
+. (Join-Path $PSScriptRoot 'PilotEvidence.ps1')
 
 function Assert-Equal($Actual, $Expected, [string]$Name) {
     if ($Actual -ne $Expected) { throw "$Name expected [$Expected], got [$Actual]" }
@@ -34,9 +35,9 @@ foreach ($version in '', '3', '3.76.0-beta', '3.76..0', '3.76.0.0.0', '3.2147483
 Assert-Equal (Get-ExpressPlan (New-ItemFixture Unknown '3.75.0') $minimum Machine '').Plan Skip 'Unknown edition'
 Assert-Equal (Get-ExpressPlan (New-ItemFixture Corporate '3.76.62') (Convert-ExpressVersion '3.77') Machine '').Plan Remove 'Custom minimum'
 foreach ($name in 'Outlook Express','SQL Server Express','Visual Studio Express','ExpressVPN','Express Corporate Tools') {
-    Assert-Equal (Test-ExpressCandidateName $name @()) $false "Excluded $name"
+    Assert-Equal (Test-ExpressCandidateName $name) $false "Excluded $name"
 }
-Assert-Equal (Test-ExpressCandidateName 'eXpress Corporate' @()) $true 'Exact Corporate candidate'
+Assert-Equal (Test-ExpressCandidateName 'eXpress Corporate') $true 'Exact Corporate candidate'
 
 $item = New-ItemFixture Public '3.1'
 $script:calls = 0
@@ -97,14 +98,36 @@ $r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSam
 Assert-Equal $r.Action Error 'Launch exception recorded'
 Assert-Equal (Get-ExpressExitCode @([pscustomobject]@{ Action = 'Busy'; Plan = 'Remove' })) 2 'Partial exit code'
 Assert-Equal (Get-ExpressExitCode @([pscustomobject]@{ Action = 'Removed'; Plan = 'Remove' })) 0 'Successful exit code'
-Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate' @()) $true 'Underscored Corporate registration'
-Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate (x64)' @()) $true 'Underscored Corporate with suffix'
-Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate Tools' @()) $false 'Unrelated Corporate-like name'
+Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate') $true 'Underscored Corporate registration'
+Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate (x64)') $true 'Underscored Corporate with suffix'
+Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate Tools') $false 'Unrelated Corporate-like name'
 Assert-Equal (Test-CorporateLabel 'eXpress_Corporate') $true 'Underscored Corporate product identity'
 Assert-Equal (Test-MsiFileVersion '3.67.45' '3.67.45.56050') $true 'MSI three-field version matches the binary build'
 Assert-Equal (Test-MsiFileVersion '3.78.62' '3.78.62.63106') $true 'Corporate three-field version matches the binary build'
 Assert-Equal (Test-MsiFileVersion '3.78.62.1' '3.78.62.63106') $false 'Conflicting explicit MSI build rejected'
 Assert-Equal (Test-MsiFileVersion '3.78.61' '3.78.62.63106') $false 'Conflicting MSI patch rejected'
+
+foreach ($fixture in @(
+    @{ Name = 'eXpress'; File = 'eXpress'; Msi = 'eXpress'; Version = '3.12'; Expected = 'Remove' },
+    @{ Name = 'eXpress'; File = 'eXpress'; Msi = 'eXpress'; Version = '999.10.1.1'; Expected = 'Remove' },
+    @{ Name = 'eXpress Corporate'; File = 'eXpress_Corporate'; Msi = 'eXpress Corporate'; Version = '3.75.99'; Expected = 'Remove' },
+    @{ Name = 'eXpress_Corporate'; File = 'eXpress_Corporate'; Msi = 'eXpress Corporate'; Version = '3.76.0'; Expected = 'Keep' }
+)) {
+    $recognized = [pscustomobject]@{
+        Name = $fixture.Name; FileProduct = $fixture.File; MsiName = $fixture.Msi
+        Publisher = 'Unlimited Technology LLC'; FileCompany = 'Unlimited Technology LLC'; MsiPublisher = 'Unlimited Technology LLC'
+        Type = 'MSI'; Owner = 'Machine'; Version = $fixture.Version
+        Code = [guid]::NewGuid().ToString('B'); Exe = 'C:\Example\eXpress.exe'; Edition = ''; Issue = ''
+    }
+    $identityResult = Get-ExpressIdentity $recognized
+    $recognized.Edition = $identityResult.Edition
+    Assert-Equal (Get-ExpressPlan $recognized $minimum Machine '').Plan $fixture.Expected "Identity without a package profile $($fixture.Name) $($fixture.Version)"
+}
+$recognized.FileCompany = 'Another Publisher'
+Assert-Equal (Get-ExpressIdentity $recognized).Issue UnknownOrConflictingPublisher 'File company mismatch blocks edition'
+$recognized.FileCompany = 'Unlimited Technology LLC'
+$recognized.FileProduct = 'eXpress'
+Assert-Equal (Get-ExpressIdentity $recognized).Issue ConflictingEdition 'Conflicting installed and binary editions skipped'
 
 # Isolate Windows file paths for these tests so the same fixtures run on Windows PowerShell 5.1 and Linux.
 & {
@@ -142,7 +165,7 @@ Assert-Equal (Test-MsiFileVersion '3.78.61' '3.78.62.63106') $false 'Conflicting
     $protected.Name = 'eXpress_Corporate'
     $candidate | Add-Member -NotePropertyMembers @{
         ResourceEvidence = 'MsiFileComponents'; ComponentIds = $publicEvidence.Components
-        ResourcePaths = $publicEvidence.Paths; CoexistenceReviewed = $true
+        ResourcePaths = $publicEvidence.Paths
     }
     $protected | Add-Member -NotePropertyMembers @{
         ResourceEvidence = 'MsiFileComponents'; ComponentIds = $corporateEvidence.Components
@@ -160,12 +183,30 @@ Assert-Equal (Test-MsiFileVersion '3.78.61' '3.78.62.63106') $false 'Conflicting
     Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Shared GUID blocks removal despite distinct folders'
     $result = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $false {} $idle $noLaunch $verifyAbsent
     Assert-Equal $result.Reason "SharedMsiComponent:$publicId" 'Pilot audit reports the blocked shared GUID'
+    $pilotId = '{4171FB60-FDC5-46CF-A4D8-4AE9CADB4BE9}'
+    $candidate.ComponentIds = @($pilotId)
+    $protected.ComponentIds = @($pilotId)
+    $candidate | Add-Member -NotePropertyName PilotPeerId -NotePropertyValue $protected.Id
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $false 'Verified pilot permits only the known shared GUID and peer'
+    $candidate.ResourcePaths = @($candidate.ResourcePaths) + @($protected.ResourcePaths[0])
+    Assert-Equal (Get-ExpressOverlapReason $candidate @($candidate,$protected)) SharedMsiResourcePath 'Real file overlap is distinguished from GUID coincidence'
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Pilot never bypasses overlapping paths'
+    $candidate.ResourcePaths = $originalPaths
+    $protected.ComponentIds += $publicId
+    $candidate.ComponentIds += $publicId
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Pilot does not permit another shared GUID'
+    $candidate.ComponentIds = @($pilotId)
+    $protected.ComponentIds = @($pilotId)
+    $trial = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $true {
+        @{ Items = @($candidate,$protected); Blocked = $false }
+    } $idle $goodLaunch $verifyAbsent { 'CorporateMismatch:ConfigurationMatches' }
+    Assert-Equal $trial.Action Error 'Corporate changes stop subsequent operations'
+    Assert-Equal $trial.Reason CorporateVerificationFailed 'Corporate mismatch reported after launch'
     $protected.ComponentIds = $corporateEvidence.Components
     $protected.ResourceEvidence = 'Unavailable'
     Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Unregistered or unresolved Corporate blocks removal'
     $protected.ResourceEvidence = 'MsiFileComponents'
-    $candidate.CoexistenceReviewed = $false
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Non-file resources require explicit package review'
+
 }
 $inventoryTokens = $null
 $inventoryErrors = $null

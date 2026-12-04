@@ -4,6 +4,7 @@ param(
     [ValidateSet('Machine','User')] [string]$Context = 'Machine',
     [string]$MinCorporateVersion = '3.76.0',
     [string]$LogDirectory,
+    [string]$PilotDirectory,
     [ValidateRange(1,3600)] [int]$TimeoutSeconds = 300,
     [switch]$Execute,
     [switch]$Diagnostic
@@ -12,6 +13,22 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Policy.ps1')
 . (Join-Path $PSScriptRoot 'Inventory.ps1')
+
+. (Join-Path $PSScriptRoot 'PilotEvidence.ps1')
+
+function Test-ExpressTargetProcess($Item) {
+    $paths = @($Item.Exe, $Item.Uninstaller) | Where-Object { $_ }
+    foreach ($path in $paths) {
+        $name = [IO.Path]::GetFileNameWithoutExtension($path)
+        foreach ($process in @(Get-Process -Name $name -ErrorAction SilentlyContinue)) {
+            try { $runningPath = $process.Path } catch { $runningPath = $null }
+            if ($runningPath -eq $path) { return 'ExpressProcessRunning' }
+            if (!$runningPath -and (Get-Process -Id $process.Id -ErrorAction SilentlyContinue)) {
+                return 'ExpressProcessIdentityUnavailable'
+            }
+        }
+    }
+}
 
 function Set-OperationMarker($Stream, [int]$State) {
     $Stream.Position = 0
@@ -54,7 +71,7 @@ function New-RunRow($Kind, $Item, $Result) {
         MsiVersion = $Item.MsiVersion; MsiPublisher = $Item.MsiPublisher; RegistryVersion = $Item.RegistryVersion
         MsiExecutablePath = $Item.MsiPath; MsiExecutableComponent = $Item.MsiComponent; MsiComponentKeyPath = $Item.MsiKeyPath
         MsiTransformsPresent = $Item.MsiTransformsPresent; ResourceEvidence = $Item.ResourceEvidence
-        ResourceCheck = $Result.ResourceCheck; MsiCoexistenceReviewed = $Item.CoexistenceReviewed
+        ResourceCheck = $Result.ResourceCheck; PilotEvidence = $Item.PilotIssue
         MsiComponentIds = $Item.ComponentIds -join '|'; MsiResourcePaths = $Item.ResourcePaths -join '|'
     }
 }
@@ -80,6 +97,15 @@ try {
         throw 'User mode requires the unelevated interactive profile owner.'
     }
 
+    $baseline = $null
+    if ($PilotDirectory) {
+        if ($Context -ne 'Machine' -or $Diagnostic -or $LogDirectory) {
+            throw 'Pilot mode requires Machine context and its protected default log directory.'
+        }
+        $baseline = Read-PilotBaseline $PilotDirectory
+        $LogDirectory = Join-Path $baseline.Directory 'Logs'
+        # Keep MSI logs in the ACL-protected pilot root, independent of the Logs folder.
+    }
     $common = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExpressRemoval'
     if (!$LogDirectory) {
         $base = if ($Context -eq 'Machine') { Join-Path $env:SystemRoot 'Logs\ExpressRemoval' } else {
@@ -102,24 +128,14 @@ try {
     Write-Host "CSV: $csv"
     Write-Host "Log: $log"
 
-    $profileDocument = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Profiles.json') -Raw -Encoding UTF8 |
-        ConvertFrom-Json)
-    if ($null -eq $profileDocument.Profiles -or $profileDocument.Profiles -isnot [array]) { throw 'Invalid evidence profile document.' }
-    $profiles = $profileDocument.Profiles
-    foreach ($profile in $profiles) {
-        if (!$profile.DisplayName -or !$profile.Publisher -or !$profile.FileProduct -or !$profile.FileCompany -or
-            $profile.Type -notin 'MSI','EXE' -or $profile.Edition -notin 'Public','Corporate' -or
-            !(Convert-ExpressVersion $profile.Version) -or $profile.AppSha256 -notmatch '\A[0-9a-f]{64}\z' -or
-            ($profile.Type -eq 'MSI' -and ($profile.ProductCode -notmatch '\A\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\z' -or
-                $profile.CacheSha256 -notmatch '\A[0-9a-f]{64}\z')) -or
-            ($profile.Type -eq 'EXE' -and $profile.UninstallerSha256 -notmatch '\A[0-9a-f]{64}\z')) {
-            throw 'Invalid entry in Profiles.json.'
-        }
-    }
     try { $installer = New-Object -ComObject WindowsInstaller.Installer } catch {
         Write-RunRow (New-RunRow 'Run' @{} @{ Plan = 'Skip'; Reason = 'WindowsInstallerApiUnavailable' })
     }
-    $refresh = { Get-ExpressInventory $profiles $installer $sid $Context ([bool]$Diagnostic) }
+    $refresh = {
+        $inventory = Get-ExpressInventory $installer $sid $Context ([bool]$Diagnostic)
+        if ($baseline) { Set-PilotSnapshotEvidence $inventory $installer $baseline $minimum }
+        $inventory
+    }
     $snapshot = & $refresh
     $rows = [Collections.Generic.List[object]]::new()
     foreach ($coverage in $snapshot.Coverage) {
@@ -147,7 +163,24 @@ try {
     }
 
     $running = {
-        @(Get-Process -ErrorAction Stop | Where-Object ProcessName -in 'eXpress','eXpress_Corporate','Uninstall eXpress').Count -gt 0
+        param($item)
+        $reason = Test-ExpressTargetProcess $item
+        if (!$reason -and $item.PilotPeerId) {
+            $peer = $snapshot.Items | Where-Object Id -eq $item.PilotPeerId
+            $reason = Test-ExpressTargetProcess $peer
+            if ($reason) { $reason = 'PilotCorporateProcessMustBeClosed' }
+        }
+        $reason
+    }
+    $verifyProtected = {
+        try {
+            $currentState = Get-ExpressInventory $installer $sid 'Machine' $false
+            $verified = Get-PilotVerification $currentState $baseline
+            $mismatches = @('RegistrationMatches','ExecutableMatches','ConfigurationMatches','BackupMatches' |
+                Where-Object { !$verified.$_ })
+            if (!$mismatches.Count) { return 'CorporateUnchanged' }
+            return ('CorporateMismatch:' + ($mismatches -join '|'))
+        } catch { return ('CorporateVerificationUnavailable:' + $_.Exception.GetType().Name) }
     }
     $launch = {
         param($item)
@@ -157,6 +190,11 @@ try {
         if ($item.Type -eq 'MSI') {
             $path = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
             $arguments = '/x ' + $item.Code + ' /qn /norestart MSIRESTARTMANAGERCONTROL=Disable'
+            if ($item.PilotPeerId) {
+                $msiLog = Join-Path $baseline.Directory ($stamp + '-msi.log')
+                $arguments += ' /L*v "' + $msiLog + '"'
+                Add-Content -LiteralPath $log -Value ("Private MSI log: " + $msiLog) -Encoding UTF8
+            }
         }
         $start = [Diagnostics.ProcessStartInfo]::new($path, $arguments)
         $start.UseShellExecute = $false
@@ -206,7 +244,7 @@ try {
         Write-RunRow (New-RunRow 'Run' @{} @{ Action = 'None'; Reason = 'NoCandidatesInScannedRegistry' })
     }
     foreach ($item in $snapshot.Items) {
-        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify
+        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify $verifyProtected
         if (!$canExecute -and $Execute -and $result.Plan -eq 'Remove') {
             $result.Action = 'Skipped'
             $result.Reason = 'ExecutionBlocked'
@@ -215,6 +253,10 @@ try {
         Write-RunRow $row
         $rows.Add($row)
         Write-Host ("{0} {1} {2} {3} {4}" -f $item.Name, $item.Version, $row.Plan, $row.Action, $row.Reason)
+        if ($item.PilotIssue) { Write-Host $item.PilotIssue }
+        if ($row.Reason -eq 'CorporateVerificationFailed') {
+            Write-Host 'Stop the rollout. Preserve the private baseline, backup and MSI log. See README recovery guidance.'
+        }
         if ($operationLock -and $row.Action -in 'Removed','Busy') { Set-OperationMarker $operationLock 0 }
         if ($row.Action -in 'Error','Indeterminate','Reboot','Busy') { $canExecute = $false }
     }

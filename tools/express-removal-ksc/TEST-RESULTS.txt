@@ -74,6 +74,12 @@ PASS MSI three-field version matches the binary build
 PASS Corporate three-field version matches the binary build
 PASS Conflicting explicit MSI build rejected
 PASS Conflicting MSI patch rejected
+PASS Identity without a package profile eXpress 3.12
+PASS Identity without a package profile eXpress 999.10.1.1
+PASS Identity without a package profile eXpress Corporate 3.75.99
+PASS Identity without a package profile eXpress_Corporate 3.76.0
+PASS File company mismatch blocks edition
+PASS Conflicting installed and binary editions skipped
 PASS No InstallLocation needed with a registered component key file
 PASS Reports the file that anchors the registered component
 PASS Reports owning MSI component GUID
@@ -87,15 +93,22 @@ PASS Corporate four-field build is preserved
 PASS File below Corporate root blocks ordinary removal
 PASS Shared GUID blocks removal despite distinct folders
 PASS Pilot audit reports the blocked shared GUID
+PASS Verified pilot permits only the known shared GUID and peer
+PASS Real file overlap is distinguished from GUID coincidence
+PASS Pilot never bypasses overlapping paths
+PASS Pilot does not permit another shared GUID
+PASS Corporate changes stop subsequent operations
+PASS Corporate mismatch reported after launch
 PASS Unregistered or unresolved Corporate blocks removal
-PASS Non-file resources require explicit package review
 PASS Inventory does not assign to the read-only HOME variable
 PASS Parse Get-ExpressSharedComponent.ps1
 PASS Parse Initialize-ExpressLock.ps1
 PASS Parse Inventory.ps1
 PASS Parse MsiEvidence.ps1
+PASS Parse PilotEvidence.ps1
 PASS Parse Policy.ps1
 PASS Parse Prepare-ExpressPilot.ps1
 PASS Parse Remove-Express.ps1
+PASS Parse SharedComponentEvidence.ps1
 PASS Parse Test-Express.ps1
-TOTAL 94 passed.
+TOTAL 107 passed.

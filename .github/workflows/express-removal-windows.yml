@@ -1,0 +1,40 @@
+name: eXpress removal Windows PowerShell
+on:
+  push:
+    branches: [codex/express-removal-ksc]
+    paths:
+      - 'tools/express-removal-ksc/**'
+      - '.github/workflows/express-removal-windows.yml'
+  pull_request:
+    paths:
+      - 'tools/express-removal-ksc/**'
+      - '.github/workflows/express-removal-windows.yml'
+permissions:
+  contents: read
+jobs:
+  powershell51:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: powershell
+        working-directory: tools/express-removal-ksc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run regression checks in Windows PowerShell 5.1
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 required'
+          }
+          .\Test-Express.ps1
+      - name: Smoke-test native Windows inventory in audit mode
+        run: |
+          $logPath = Join-Path $env:RUNNER_TEMP 'express-audit'
+          & (Join-Path $PSHOME 'powershell.exe') -NoProfile -File .\Remove-Express.ps1 -LogDirectory $logPath
+          $code = $LASTEXITCODE
+          if ($code -notin 0,2) { throw "Audit exit code $code" }
+          $csv = @(Get-ChildItem -LiteralPath $logPath -Filter '*.csv')
+          if ($csv.Count -ne 1) { throw 'Expected one CSV audit log' }
+          $coverage = @(Import-Csv -LiteralPath $csv[0].FullName |
+              Where-Object { $_.Kind -eq 'Coverage' -and $_.Owner -eq 'Machine' -and $_.Action -eq 'Scanned' })
+          if ($coverage.Count -ne 2) { throw 'Expected native audit coverage of both registry views' }
+          exit 0

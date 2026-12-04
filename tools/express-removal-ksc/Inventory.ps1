@@ -86,7 +86,29 @@ function Test-MsiFileVersion([string]$RegistrationVersion, [string]$BinaryVersio
     return $RegistrationVersion.Split('.').Count -eq 3 -and $registered.ToString(3) -eq $binary.ToString(3)
 }
 
-function Get-ExpressEvidence($Record, $Profiles, $Installer, [string]$Sid, [bool]$Diagnostic) {
+function Get-ExpressLabelEdition([string]$Name) {
+    if (Test-CorporateLabel $Name) { return 'Corporate' }
+    if ($Name -match '\AeXpress(?:\s*\(.*\))?\z') { return 'Public' }
+}
+
+function Get-ExpressIdentity($Item) {
+    if ($Item.Publisher -ne 'Unlimited Technology LLC' -or
+        $Item.FileCompany -ne 'Unlimited Technology LLC' -or
+        ($Item.Type -eq 'MSI' -and $Item.MsiPublisher -ne 'Unlimited Technology LLC')) {
+        return @{ Issue = 'UnknownOrConflictingPublisher' }
+    }
+    $name = Get-ExpressLabelEdition $Item.Name
+    $binary = Get-ExpressLabelEdition $Item.FileProduct
+    if (!$name -or !$binary) { return @{ Issue = 'UnrecognizedEditionMetadata' } }
+    $msi = if ($Item.Type -eq 'MSI') { Get-ExpressLabelEdition $Item.MsiName } else { $name }
+    if ($name -ne $binary -or $name -ne $msi -or
+        ($Item.Exe -like '*\eXpress_Corporate.exe' -and $name -ne 'Corporate')) {
+        return @{ Issue = 'ConflictingEdition' }
+    }
+    return @{ Edition = $name }
+}
+
+function Get-ExpressEvidence($Record, $Installer, [string]$Sid, [bool]$Diagnostic) {
     $item = [pscustomobject]@{
         Id = $Record.Id; Owner = $Record.Owner; View = $Record.View; Name = $Record.Name
         Version = $Record.Version; Publisher = $Record.Publisher; Root = $Record.Root
@@ -95,7 +117,7 @@ function Get-ExpressEvidence($Record, $Profiles, $Installer, [string]$Sid, [bool
         FileVersion = ''; FileProductVersion = ''; MsiName = ''; MsiVersion = ''; MsiPublisher = ''
         Fingerprint = ''; ProfilePath = $Record.ProfilePath; RegistryVersion = $Record.Version
         MsiComponent = ''; MsiPath = ''; MsiKeyPath = ''; ResourceEvidence = 'Unavailable'; MsiTransformsPresent = $false
-        ComponentIds = @(); ResourcePaths = @(); CoexistenceReviewed = $false
+        ComponentIds = @(); ResourcePaths = @(); PilotPeerId = ''; PilotIssue = ''
     }
     if ($Record.IsMsi) { $item.Type = 'MSI' }
     try {
@@ -138,7 +160,7 @@ function Get-ExpressEvidence($Record, $Profiles, $Installer, [string]$Sid, [bool
             if (($Record.RawRoot -and (Get-SafeLocalPath $Record.RawRoot) -ne $resolvedRoot) -or
                 ($Record.Root -and $Record.Root -ne $resolvedRoot) -or
                 ($msiRoot -and (Get-SafeLocalPath $msiRoot) -ne $resolvedRoot) -or
-                $item.MsiName -ne $item.Name -or $item.MsiPublisher -ne $item.Publisher) {
+                $item.MsiPublisher -ne $item.Publisher) {
                 $item.Issue = 'ConflictingMsiRegistration'
                 return $item
             }
@@ -197,33 +219,16 @@ function Get-ExpressEvidence($Record, $Profiles, $Installer, [string]$Sid, [bool
             }
             $item.UninstallerHash = (Get-FileHash -LiteralPath $item.Uninstaller -Algorithm SHA256).Hash
         }
-        if ($Diagnostic -or $item.Issue) {
-            if (!$item.Issue) { $item.Issue = 'DiagnosticOnly' }
-            return $item
+        if (!$item.Issue) {
+            $classification = Get-ExpressIdentity $item
+            $item.Edition = $classification.Edition
+            $item.Issue = $classification.Issue
         }
-        $matching = @($Profiles | Where-Object {
-            $_.Type -eq $item.Type -and $_.DisplayName -eq $item.Name -and $_.Publisher -eq $item.Publisher -and
-            $_.FileProduct -eq $item.FileProduct -and $_.FileCompany -eq $item.FileCompany -and
-            (Convert-ExpressVersion $_.Version) -eq $fileVersion -and $_.AppSha256 -eq $item.AppHash -and
-            (($item.Type -eq 'MSI' -and $_.ProductCode -eq $item.Code -and $_.CacheSha256 -eq $item.CacheHash) -or
-             ($item.Type -eq 'EXE' -and $_.UninstallerSha256 -eq $item.UninstallerHash))
-        })
-        if ($matching.Count -ne 1) {
-            $item.Issue = 'NoUniqueApprovedEvidenceProfile'
-            return $item
-        }
-        $item.Edition = $matching[0].Edition
-        if ($item.Edition -notin 'Public','Corporate' -or
-            ((Test-CorporateLabel $item.Name) -and $item.Edition -ne 'Corporate') -or
-            ((Test-CorporateLabel $item.FileProduct) -and $item.Edition -ne 'Corporate') -or
-            ($item.Exe -like '*\eXpress_Corporate.exe' -and $item.Edition -ne 'Corporate')) {
-            $item.Issue = 'ConflictingEdition'
-            return $item
-        }
-        $item.CoexistenceReviewed = $matching[0].MsiCoexistenceReviewed -is [bool] -and $matching[0].MsiCoexistenceReviewed
+        if ($item.Issue) { return $item }
+        if ($Diagnostic) { $item.Issue = 'DiagnosticOnly' }
         $item.Fingerprint = (@($item.Edition, $fileVersion, $item.Root, $item.Name, $item.Publisher,
             $item.Code, $item.AppHash, $item.CacheHash, $item.UninstallerHash, $item.MsiComponent,
-            $item.ResourceEvidence, $item.CoexistenceReviewed) + @($item.ResourcePaths | Sort-Object) +
+            $item.ResourceEvidence) + @($item.ResourcePaths | Sort-Object) +
             @($item.ComponentIds | Sort-Object)) -join '|'
     } catch {
         $item.Issue = 'EvidenceUnavailable:' + $_.Exception.GetType().Name
@@ -231,9 +236,8 @@ function Get-ExpressEvidence($Record, $Profiles, $Installer, [string]$Sid, [bool
     return $item
 }
 
-function Test-ExpressCandidateName([string]$Name, $Profiles) {
-    $names = @('eXpress', 'eXpress Corporate', 'eXpress_Corporate') + @($Profiles | ForEach-Object DisplayName)
-    return $Name -and ($Name -in $names -or $Name -match '\AeXpress(?:(?:\s+|_)Corporate)?\s*\(')
+function Test-ExpressCandidateName([string]$Name) {
+    return [bool](Get-ExpressLabelEdition $Name)
 }
 
 function Get-ExpressProgramFiles {
@@ -270,7 +274,7 @@ function Get-UnregisteredCorporateEvidence($Items) {
     }
 }
 
-function Get-ExpressInventory($Profiles, $Installer, [string]$Sid, [string]$Context, [bool]$Diagnostic) {
+function Get-ExpressInventory( $Installer, [string]$Sid, [string]$Context, [bool]$Diagnostic) {
     $records = [Collections.Generic.List[object]]::new()
     $coverage = [Collections.Generic.List[object]]::new()
     $homes = @{}
@@ -337,7 +341,7 @@ function Get-ExpressInventory($Profiles, $Installer, [string]$Sid, [string]$Cont
     $otherLocations = [Collections.Generic.List[object]]::new()
     $seen = @{}
     foreach ($record in $records) {
-        if (!(Test-ExpressCandidateName $record.Name $Profiles)) {
+        if (!(Test-ExpressCandidateName $record.Name)) {
             if ($record.Root -or $record.Code) { $otherLocations.Add($record) }
             continue
         }
@@ -347,7 +351,7 @@ function Get-ExpressInventory($Profiles, $Installer, [string]$Sid, [string]$Cont
             if ($seen.ContainsKey($userKey)) { continue }
             $seen[$userKey] = $true
         }
-        $items.Add((Get-ExpressEvidence $record $Profiles $Installer $Sid $Diagnostic))
+        $items.Add((Get-ExpressEvidence $record $Installer $Sid $Diagnostic))
     }
     foreach ($fileOnly in (Get-UnregisteredCorporateEvidence $items.ToArray())) { $items.Add($fileOnly) }
     [pscustomobject]@{ Items = $items.ToArray(); Coverage = $coverage.ToArray(); OtherLocations = $otherLocations.ToArray(); Blocked = $blocked }
