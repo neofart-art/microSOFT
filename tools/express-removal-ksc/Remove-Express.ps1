@@ -190,11 +190,15 @@ try {
         if ($item.Type -eq 'MSI') {
             $path = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
             $arguments = '/x ' + $item.Code + ' /qn /norestart MSIRESTARTMANAGERCONTROL=Disable'
-            if ($item.PilotPeerId) {
-                $msiLog = Join-Path $baseline.Directory ($stamp + '-msi.log')
-                $arguments += ' /L*v "' + $msiLog + '"'
-                Add-Content -LiteralPath $log -Value ("Private MSI log: " + $msiLog) -Encoding UTF8
+            $privateLogRoot = if ($baseline) { $baseline.Directory } else {
+                $pathForRun = Join-Path $common ('MsiLogs-' + $stamp)
+                if (Test-Path -LiteralPath $pathForRun) { Assert-PrivatePilotDirectory $pathForRun }
+                else { New-ExpressPrivateDirectory $pathForRun }
+                $pathForRun
             }
+            $msiLog = Join-Path $privateLogRoot ($stamp + '-' + $item.Code.Trim([char[]]'{}') + '-msi.log')
+            $arguments += ' /L*v "' + $msiLog + '"'
+            Add-Content -LiteralPath $log -Value ("Private MSI log: " + $msiLog) -Encoding UTF8
         }
         $start = [Diagnostics.ProcessStartInfo]::new($path, $arguments)
         $start.UseShellExecute = $false
@@ -258,7 +262,9 @@ try {
             Write-Host 'Stop the rollout. Preserve the private baseline, backup and MSI log. See README recovery guidance.'
         }
         if ($operationLock -and $row.Action -in 'Removed','Busy') { Set-OperationMarker $operationLock 0 }
-        if ($row.Action -in 'Error','Indeterminate','Reboot','Busy') { $canExecute = $false }
+        if ($row.Action -in 'Error','Indeterminate','Reboot' -or $row.Reason -eq 'WindowsInstallerBusy') {
+            $canExecute = $false
+        }
     }
     foreach ($row in $rows | Where-Object Kind -eq 'Run') { Write-RunRow $row }
     $summary = 'Found={0} Keep={1} PlannedRemove={2} Removed={3} Skipped={4} Errors={5} Busy={6} Reboot={7}' -f
@@ -267,6 +273,10 @@ try {
         @($rows | Where-Object { $_.Plan -eq 'Skip' -or $_.Action -eq 'Skipped' }).Count,
         @($rows | Where-Object Action -in 'Error','Indeterminate').Count,
         @($rows | Where-Object Action -eq 'Busy').Count, @($rows | Where-Object Action -eq 'Reboot').Count
+    if (!@($rows | Where-Object Kind -eq 'Installation' | Where-Object Plan -ne 'Keep').Count) {
+        Write-Host 'No eligible installations in the scanned scope.'
+        Add-Content -LiteralPath $log -Value 'No eligible installations in the scanned scope.' -Encoding UTF8
+    }
     Write-Host $summary
     Add-Content -LiteralPath $log -Value $summary -Encoding UTF8
     $exitCode = Get-ExpressExitCode $rows

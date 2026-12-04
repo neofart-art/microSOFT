@@ -46,16 +46,7 @@ try {
     $path = Join-Path $common ('ExpressPilot-' + [guid]::NewGuid().ToString('N'))
     if (Test-Path -LiteralPath $path) { throw 'Pilot directory already exists.' }
 
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
-        $account = [Security.Principal.SecurityIdentifier]::new($sid)
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $account, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-    }
-    $null = [IO.Directory]::CreateDirectory($path, $acl)
-    Assert-PrivatePilotDirectory $path
+    New-ExpressPrivateDirectory $path
     $backup = Join-Path $path 'Corporate-AppConfig.ini'
     [IO.File]::Copy($config, $backup, $false)
     if ((Get-PilotFileHash $backup) -ne $configHash -or (Get-PilotFileHash $config) -ne $configHash -or

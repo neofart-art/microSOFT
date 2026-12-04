@@ -31,6 +31,20 @@ function Assert-PrivatePilotDirectory([string]$Path) {
     }
 }
 
+function New-ExpressPrivateDirectory([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { throw 'Private directory already exists.' }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
+        $account = [Security.Principal.SecurityIdentifier]::new($sid)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $account, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    $null = [IO.Directory]::CreateDirectory($Path, $acl)
+    Assert-PrivatePilotDirectory $Path
+}
+
 function Get-PilotFileHash([string]$Path) {
     if (!(Test-PlainPath $Path $false)) { throw 'Invalid pilot evidence file path.' }
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
@@ -92,21 +106,62 @@ function Get-PilotVerification($Snapshot, $Baseline) {
     }
 }
 
-function Test-PilotIniEvidence($Report, [string]$Root) {
-    if ($Report.ApplicationFolderStatus -ne 'Corroborated' -or $Report.ApplicationFolder -ne $Root -or
-        $Report.TransformsPresent -ne $false -or @($Report.Errors | Where-Object { $_ }).Count -or
-        $Report.Component.Name -ne 'AddLineTo_AppConfig.ini' -or $Report.Component.Attributes -ne 256 -or
-        $Report.Component.KeyPath -or $Report.Component.Directory -ne 'APPLICATIONFOLDER' -or
-        $Report.RemoveIniFile.Status -ne 'TableAbsent' -or $Report.IniFile.Status -ne 'Read' -or
-        @($Report.OtherComponentTables | Where-Object { $_ }).Count -or $Report.IniTargets.Count -ne 1 -or
-        $Report.IniTargets[0] -ne (Join-Path $Root 'AppConfig.ini')) { return $false }
-    $rows = @($Report.IniFile.Rows)
+function Get-PilotComponentIssue($Report, [string]$Root) {
+    if (@($Report.Errors | Where-Object { $_ }).Count) { return 'ComponentReport:ReadError' }
+    if ($Report.TransformsPresent -ne $false) { return 'ComponentReport:TransformsUnconfirmed' }
+    if ($Report.ApplicationFolderStatus -ne 'Corroborated' -or $Report.ApplicationFolder -ne $Root) {
+        return "Directory:APPLICATIONFOLDER:$($Report.ApplicationFolderStatus):Expected:$Root"
+    }
+    if ($Report.Component.Name -ne 'AddLineTo_AppConfig.ini' -or $Report.Component.Attributes -ne 256 -or
+        $Report.Component.KeyPath -or $Report.Component.Condition -or $Report.Component.Directory -cne 'APPLICATIONFOLDER') {
+        return 'Component:AddLineTo_AppConfig.ini:UnexpectedDefinition'
+    }
+    if ($Report.RemoveIniFile.Status -ne 'TableAbsent') { return "RemoveIniFile:ExpectedAbsent:$($Report.RemoveIniFile.Status)" }
+    $other = @($Report.OtherComponentTables | Where-Object { $_ })
+    if ($other.Count) { return ('Component:UnsupportedResourceTables:' + ($other -join '|')) }
+
+    if ($Report.CreateFolder.Status -notin 'Read','TableAbsent') {
+        return "CreateFolder:RowsUnconfirmed:$($Report.CreateFolder.Status)"
+    }
+    foreach ($folder in $Report.CreateFolder.Rows) {
+        if ($folder.Resolution -ne 'CorroboratedApplicationFolder' -or !$folder.TargetPath) {
+            return "CreateFolder:$($folder.Directory):UnresolvedTarget"
+        }
+        if ($folder.Directory -cne 'APPLICATIONFOLDER' -or $folder.TargetPath -ne $Root) {
+            return "CreateFolder:$($folder.Directory):OutsideOwnRoot:$($folder.TargetPath)"
+        }
+    }
+
+    $expectedIni = Join-Path $Root 'AppConfig.ini'
+    if ($Report.IniFile.Status -ne 'Read' -or $Report.IniTargets.Count -ne 1 -or $Report.IniTargets[0] -ne $expectedIni) {
+        return "IniFile:AppConfig.ini:TargetUnconfirmed:$($Report.IniFile.Status)"
+    }
     $keys = @('AutoLaunchCts','AutoUpdate','StartMinimized','Update','Vdi')
-    return $rows.Count -eq $keys.Count -and
-        !@($rows | Where-Object { $_.Key -notin $keys -or $_.Section -ne 'AppConfig' -or $_.Action -ne '0' -or
-            $_.DirProperty -ne 'APPLICATIONFOLDER' }).Count -and
-        @($rows.Key | Sort-Object -Unique).Count -eq $keys.Count -and
-        'RemoveIniValues' -in $Report.IniSequence.Action -and 'WriteIniValues' -in $Report.IniSequence.Action
+    $rows = @($Report.IniFile.Rows)
+    if ($rows.Count -ne $keys.Count -or
+        @($rows | Where-Object { $_.Key -notin $keys -or $_.Section -ne 'AppConfig' -or $_.Action -ne '0' -or
+            $_.DirProperty -cne 'APPLICATIONFOLDER' }).Count -or
+        @($rows.Key | Sort-Object -Unique).Count -ne $keys.Count) { return 'IniFile:AppConfig:UnexpectedRows' }
+    if ('RemoveIniValues' -notin $Report.IniSequence.Action -or 'WriteIniValues' -notin $Report.IniSequence.Action) {
+        return 'InstallExecuteSequence:IniActionsUnconfirmed'
+    }
+}
+
+function Get-PilotResourceOverlap($PublicReport, $CorporateReport) {
+    $left = $PublicReport.ApplicationFolder
+    $right = $CorporateReport.ApplicationFolder
+    if ($left -eq $right -or (Test-BelowPath $left $right) -or (Test-BelowPath $right $left)) {
+        return "Directory:APPLICATIONFOLDER:OverlapsCorporate:$left|$right"
+    }
+    foreach ($folder in $PublicReport.CreateFolder.Rows) {
+        $target = $folder.TargetPath
+        if ($target -eq $right -or (Test-BelowPath $target $right) -or (Test-BelowPath $right $target)) {
+            return "CreateFolder:$($folder.Directory):OverlapsCorporate:$target|$right"
+        }
+    }
+    if ($PublicReport.IniTargets[0] -eq $CorporateReport.IniTargets[0]) {
+        return "IniFile:AppConfig.ini:SharedTarget:$($PublicReport.IniTargets[0])"
+    }
 }
 
 function Get-PilotFileId([string]$Path) {
@@ -136,19 +191,25 @@ function Set-PilotSnapshotEvidence($Snapshot, $Installer, $Baseline, [version]$M
         if ($public.Code -ne $Baseline.PublicProductCode -or $public.AppHash -ne $Baseline.PublicExeSha256 -or
             $public.CacheHash -ne $Baseline.PublicMsiSha256) { throw 'PilotPublicBaselineChangedOrLegacy' }
         $verification = Get-PilotVerification $Snapshot $Baseline
-        if (!$verification.RegistrationMatches -or !$verification.ExecutableMatches -or
-            !$verification.ConfigurationMatches -or !$verification.BackupMatches) { throw 'PilotCorporateBaselineChanged' }
+        $changed = @('RegistrationMatches','ExecutableMatches','ConfigurationMatches','BackupMatches' |
+            Where-Object { $verification.$_ -eq $false })
+        if ($changed.Count) { throw ('PilotCorporateBaselineChanged:' + ($changed -join '|')) }
         $guid = '{4171FB60-FDC5-46CF-A4D8-4AE9CADB4BE9}'
         $shared = @($public.ComponentIds | Where-Object { $_ -in $corporate.ComponentIds } | Sort-Object -Unique)
         if ($shared.Count -ne 1 -or $shared[0] -ne $guid) { throw 'PilotSharedComponentSetChanged' }
         $publicReport = Get-ComponentReport $Installer $public.Code $guid 'eXpress.exe'
         $corporateReport = Get-ComponentReport $Installer $corporate.Code $guid 'eXpress_Corporate.exe'
-        if (!(Test-PilotIniEvidence $publicReport $public.Root) -or
-            !(Test-PilotIniEvidence $corporateReport $corporate.Root) -or
-            $publicReport.IniTargets[0] -eq $corporateReport.IniTargets[0]) { throw 'PilotIniResourcesUnconfirmed' }
-        if ((Get-PilotFileId $publicReport.IniTargets[0]) -eq (Get-PilotFileId $corporateReport.IniTargets[0])) {
-            throw 'PilotIniFilesSharePhysicalIdentity'
-        }
+        $publicIssue = Get-PilotComponentIssue $publicReport $public.Root
+        if ($publicIssue) { throw "Public:$publicIssue" }
+        $corporateIssue = Get-PilotComponentIssue $corporateReport $corporate.Root
+        if ($corporateIssue) { throw "Corporate:$corporateIssue" }
+        $overlap = Get-PilotResourceOverlap $publicReport $corporateReport
+        if ($overlap) { throw $overlap }
+        try {
+            $publicIniId = Get-PilotFileId $publicReport.IniTargets[0]
+            $corporateIniId = Get-PilotFileId $corporateReport.IniTargets[0]
+        } catch { throw 'IniFile:AppConfig.ini:PhysicalIdentityUnconfirmed' }
+        if ($publicIniId -eq $corporateIniId) { throw 'IniFile:AppConfig.ini:SharedPhysicalIdentity' }
         $public.PilotPeerId = $corporate.Id
         $public.PilotIssue = 'VerifiedSinglePcIniTrial'
     } catch {

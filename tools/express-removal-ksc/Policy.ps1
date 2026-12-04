@@ -121,7 +121,7 @@ function Invoke-ExpressDecision {
         }
         $runningReason = & $Running $current
         if ($runningReason) {
-            $result.Action = 'Skipped'
+            $result.Action = 'Busy'
             $result.Reason = if ($runningReason -is [string]) { $runningReason } else { 'ExpressProcessRunning' }
             return $result
         }

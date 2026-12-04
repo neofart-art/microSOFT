@@ -42,6 +42,7 @@ PASS Audit does not launch
 PASS Revalidation blocks update to protected Corporate
 PASS Revalidation explains protected version
 PASS Running app skipped
+PASS Running app is reported as Busy
 PASS SYSTEM cannot launch user EXE
 PASS Another user cannot launch user EXE
 PASS Potential shared AppData blocks EXE removal
@@ -83,9 +84,17 @@ PASS Identity without a package profile eXpress Corporate 3.75.99
 PASS Identity without a package profile eXpress_Corporate 3.76.0
 PASS File company mismatch blocks edition
 PASS Conflicting installed and binary editions skipped
-PASS Known INI component with corroborated path passes narrow proof
+PASS Corroborated CreateFolder root is accepted
+PASS Unresolved CreateFolder property blocks pilot
+PASS Resolved folder outside its own root is refused
+PASS Unreadable CreateFolder blocks pilot
 PASS Unreviewed Registry resource blocks pilot
 PASS Duplicate or missing INI key blocks pilot
+PASS Independent MSI CreateFolder roots do not overlap
+PASS A common root is blocked
+PASS Nested roots are blocked on the path boundary
+PASS CreateFolder ancestor of Corporate is blocked
+PASS CreateFolder explicitly targeting Corporate is blocked
 PASS No InstallLocation needed with a registered component key file
 PASS Reports the file that anchors the registered component
 PASS Reports owning MSI component GUID
@@ -117,4 +126,4 @@ PASS Parse Prepare-ExpressPilot.ps1
 PASS Parse Remove-Express.ps1
 PASS Parse SharedComponentEvidence.ps1
 PASS Parse Test-Express.ps1
-TOTAL 110 passed.
+TOTAL 119 passed.

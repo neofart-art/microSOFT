@@ -57,6 +57,7 @@ Assert-Equal $r.Reason EvidenceChangedOrRemovalNoLongerAllowed 'Revalidation blo
 Assert-Equal $r.Verification CorporateAtOrAboveMinimum 'Revalidation explains protected version'
 $r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame { $true } $noLaunch $verifyAbsent
 Assert-Equal $r.Reason ExpressProcessRunning 'Running app skipped'
+Assert-Equal $r.Action Busy 'Running app is reported as Busy'
 $exe = New-ItemFixture Public '3.2' EXE 'S-1-5-21-1'
 $r = Invoke-ExpressDecision $exe @($exe) $minimum Machine 'S-1-5-18' $true {} $idle $noLaunch $verifyAbsent
 Assert-Equal $r.Reason RequiresProfileOwner 'SYSTEM cannot launch user EXE'
@@ -141,12 +142,43 @@ $iniFixture = [pscustomobject]@{
         }
     ) }
 }
-Assert-Equal (Test-PilotIniEvidence $iniFixture $PSScriptRoot) $true 'Known INI component with corroborated path passes narrow proof'
+$iniFixture | Add-Member -NotePropertyName CreateFolder -NotePropertyValue @{
+    Status = 'Read'; Rows = @([pscustomobject]@{
+        Directory = 'APPLICATIONFOLDER'; TargetPath = $PSScriptRoot; Resolution = 'CorroboratedApplicationFolder'
+    })
+}
+Assert-Equal (Get-PilotComponentIssue $iniFixture $PSScriptRoot) $null 'Corroborated CreateFolder root is accepted'
+$folderRow = $iniFixture.CreateFolder.Rows[0]
+$folderRow.Directory = 'CommonAppDataFolder'
+$folderRow.Resolution = 'UnresolvedDirectoryProperty'
+Assert-Equal (Get-PilotComponentIssue $iniFixture $PSScriptRoot) 'CreateFolder:CommonAppDataFolder:UnresolvedTarget' 'Unresolved CreateFolder property blocks pilot'
+$folderRow.Directory = 'APPLICATIONFOLDER'
+$folderRow.Resolution = 'CorroboratedApplicationFolder'
+$folderRow.TargetPath = Join-Path $PSScriptRoot 'Other'
+Assert-Equal (Get-PilotComponentIssue $iniFixture $PSScriptRoot) "CreateFolder:APPLICATIONFOLDER:OutsideOwnRoot:$($folderRow.TargetPath)" 'Resolved folder outside its own root is refused'
+$folderRow.TargetPath = $PSScriptRoot
+$iniFixture.CreateFolder.Status = 'ReadError'
+Assert-Equal (Get-PilotComponentIssue $iniFixture $PSScriptRoot) 'CreateFolder:RowsUnconfirmed:ReadError' 'Unreadable CreateFolder blocks pilot'
+$iniFixture.CreateFolder.Status = 'Read'
 $iniFixture.OtherComponentTables = @('Registry')
-Assert-Equal (Test-PilotIniEvidence $iniFixture $PSScriptRoot) $false 'Unreviewed Registry resource blocks pilot'
+Assert-Equal (Get-PilotComponentIssue $iniFixture $PSScriptRoot) 'Component:UnsupportedResourceTables:Registry' 'Unreviewed Registry resource blocks pilot'
 $iniFixture.OtherComponentTables = @()
 $iniFixture.IniFile.Rows[0].Key = 'Update'
-Assert-Equal (Test-PilotIniEvidence $iniFixture $PSScriptRoot) $false 'Duplicate or missing INI key blocks pilot'
+Assert-Equal (Get-PilotComponentIssue $iniFixture $PSScriptRoot) 'IniFile:AppConfig:UnexpectedRows' 'Duplicate or missing INI key blocks pilot'
+
+$publicReport = @{ ApplicationFolder = 'C:\Apps\eXpress'; IniTargets = @('C:\Apps\eXpress\AppConfig.ini')
+    CreateFolder = @{ Rows = @(@{ Directory = 'APPLICATIONFOLDER'; TargetPath = 'C:\Apps\eXpress' }) } }
+$corporateReport = @{ ApplicationFolder = 'C:\Apps\eXpress_Corporate'; IniTargets = @('C:\Apps\eXpress_Corporate\AppConfig.ini') }
+Assert-Equal (Get-PilotResourceOverlap $publicReport $corporateReport) $null 'Independent MSI CreateFolder roots do not overlap'
+$corporateReport.ApplicationFolder = $publicReport.ApplicationFolder
+Assert-Equal ((Get-PilotResourceOverlap $publicReport $corporateReport) -like 'Directory:APPLICATIONFOLDER:OverlapsCorporate:*') $true 'A common root is blocked'
+$corporateReport.ApplicationFolder = 'C:\Apps\eXpress\Corporate'
+Assert-Equal ((Get-PilotResourceOverlap $publicReport $corporateReport) -like 'Directory:APPLICATIONFOLDER:OverlapsCorporate:*') $true 'Nested roots are blocked on the path boundary'
+$corporateReport.ApplicationFolder = 'C:\Apps\eXpress_Corporate'
+$publicReport.CreateFolder.Rows[0].TargetPath = 'C:\Apps'
+Assert-Equal ((Get-PilotResourceOverlap $publicReport $corporateReport) -like 'CreateFolder:APPLICATIONFOLDER:OverlapsCorporate:*') $true 'CreateFolder ancestor of Corporate is blocked'
+$publicReport.CreateFolder.Rows[0].TargetPath = 'C:\Apps\eXpress_Corporate'
+Assert-Equal ((Get-PilotResourceOverlap $publicReport $corporateReport) -like 'CreateFolder:APPLICATIONFOLDER:OverlapsCorporate:*') $true 'CreateFolder explicitly targeting Corporate is blocked'
 
 # Isolate Windows file paths for these tests so the same fixtures run on Windows PowerShell 5.1 and Linux.
 & {

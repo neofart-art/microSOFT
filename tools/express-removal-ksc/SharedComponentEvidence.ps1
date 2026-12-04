@@ -14,11 +14,24 @@ function Read-IniComponentRows($Database, [string]$Table, $Tables, [string]$Comp
     }
 }
 
+function Read-CreateFolderComponentRows($Database, $Tables, [string]$Component) {
+    if ('CreateFolder' -notin $Tables) { return @{ Status = 'TableAbsent'; Rows = @() } }
+    try {
+        $query = 'SELECT `Directory_` FROM `CreateFolder` WHERE `Component_` = ''{0}''' -f $Component
+        $rows = foreach ($row in @(Read-MsiRows $Database $query 1)) {
+            [pscustomobject]@{ Directory = $row[0]; TargetPath = $null; Resolution = 'UnresolvedDirectoryProperty' }
+        }
+        @{ Status = 'Read'; Rows = @($rows | Where-Object { $_ }) }
+    } catch {
+        @{ Status = 'ReadError'; Rows = @(); Error = $_.Exception.GetType().Name }
+    }
+}
+
 function Get-ComponentReport($Installer, [string]$Code, [string]$Guid, [string]$ExpectedExe) {
     $report = [ordered]@{
         ProductCode = $Code; ProductName = ''; ProductVersion = ''
         ComponentId = $Guid; ComponentPathStatus = 'NotChecked'; RegisteredComponentPath = $null
-        Component = $null; IniFile = $null; RemoveIniFile = $null; IniSequence = @()
+        Component = $null; IniFile = $null; RemoveIniFile = $null; CreateFolder = $null; IniSequence = @()
         ApplicationFolder = $null; ApplicationFolderStatus = 'Unresolved'
         ApplicationFolderFromComponent = $null; ApplicationFolderFromExecutable = $null
         ExecutablePath = $null; ExecutableMsiDirectory = $null
@@ -58,10 +71,11 @@ function Get-ComponentReport($Installer, [string]$Code, [string]$Guid, [string]$
         }
         $report.IniFile = Read-IniComponentRows $db 'IniFile' $tables $record[0]
         $report.RemoveIniFile = Read-IniComponentRows $db 'RemoveIniFile' $tables $record[0]
+        $report.CreateFolder = Read-CreateFolderComponentRows $db $tables $record[0]
         $linked = 'SELECT `Table` FROM `_Columns` WHERE `Name` = ''Component_'''
         foreach ($tableRow in @(Read-MsiRows $db $linked 1)) {
             $name = $tableRow[0]
-            if ($name -in 'IniFile','FeatureComponents') { continue }
+            if ($name -in 'IniFile','CreateFolder','FeatureComponents') { continue }
             if ($name -notmatch '\A[A-Za-z_][A-Za-z0-9_]*\z') { throw 'Unexpected MSI table name.' }
             $query = 'SELECT `Component_` FROM `{0}` WHERE `Component_` = ''{1}''' -f $name, $record[0]
             if (@(Read-MsiRows $db $query 1).Count) { $report.OtherComponentTables += $name }
@@ -103,6 +117,13 @@ function Get-ComponentReport($Installer, [string]$Code, [string]$Guid, [string]$
         elseif ($report.ApplicationFolderFromExecutable) { $report.ApplicationFolderStatus = 'ExecutablePathOnly' }
 
         if ($report.ApplicationFolder) {
+            foreach ($folder in $report.CreateFolder.Rows) {
+                # Only this property has two independent, current machine MSI observations.
+                if ($folder.Directory -ceq 'APPLICATIONFOLDER') {
+                    $folder.TargetPath = $report.ApplicationFolder
+                    $folder.Resolution = 'CorroboratedApplicationFolder'
+                }
+            }
             $targets = foreach ($row in ($report.IniFile.Rows + $report.RemoveIniFile.Rows)) {
                 $longName = ($row.FileName -split '\|')[-1]
                 if ($row.DirProperty -eq 'APPLICATIONFOLDER' -and $longName -match '\A[^\\/:*?"<>|]+\.ini\z') {
