@@ -1,0 +1,149 @@
+name: eXpress removal Windows PowerShell
+on:
+  push:
+    branches: [codex/express-removal-ksc]
+    paths:
+      - 'tools/express-removal-ksc/**'
+      - '.github/workflows/express-removal-windows.yml'
+  pull_request:
+    paths:
+      - 'tools/express-removal-ksc/**'
+      - '.github/workflows/express-removal-windows.yml'
+permissions:
+  contents: read
+jobs:
+  powershell51:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: powershell
+        working-directory: tools/express-removal-ksc
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run regression checks in Windows PowerShell 5.1
+        run: |
+          if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+            throw 'Windows PowerShell 5.1 required'
+          }
+          .\Test-Express.ps1
+      - name: Verify native file identity for the pilot INI check
+        run: |
+          . .\Inventory.ps1
+          . .\PilotEvidence.ps1
+          $ini = Join-Path $env:RUNNER_TEMP 'Shared setting.ini'
+          $other = Join-Path $env:RUNNER_TEMP 'Different setting.ini'
+          $aliasPath = Join-Path $env:RUNNER_TEMP 'Hard link setting.ini'
+          Set-Content -LiteralPath $ini -Value 'test'
+          Set-Content -LiteralPath $other -Value 'test'
+          $null = New-Item -ItemType HardLink -Path $aliasPath -Value $ini
+          $originalId = Get-PilotFileId $ini
+          if ($originalId -ne (Get-PilotFileId $aliasPath) -or $originalId -eq (Get-PilotFileId $other)) {
+            throw 'Unexpected native filesystem identity'
+          }
+      - name: Query actual MSI CreateFolder metadata without installing
+        run: |
+          . .\Inventory.ps1
+          . .\SharedComponentEvidence.ps1
+          $msi = [IO.Path]::Combine($env:RUNNER_TEMP, 'CreateFolder test.msi')
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.OpenDatabase($msi, 3)
+          Write-Host 'Temporary database opened'
+          try {
+            $statements = @(
+              'CREATE TABLE `CreateFolder` (`Directory_` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Directory_`, `Component_`)'
+              'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''APPLICATIONFOLDER'', ''AppIni'')'
+              'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''UnexpectedFolder'', ''OtherComponent'')'
+            )
+            foreach ($statement in $statements) {
+              $view = $db.OpenView($statement)
+              try { $view.Execute() }
+              finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
+            }
+            $db.Commit()
+            Write-Host 'Fixture rows written'
+            $rows = Read-CreateFolderComponentRows $db @('CreateFolder') 'AppIni'
+            if ($rows.Status -ne 'Read' -or $rows.Rows.Count -ne 1 -or $rows.Rows[0].Directory -ne 'APPLICATIONFOLDER') {
+              throw "Unexpected CreateFolder query result: $($rows.Status)"
+            }
+            $missing = Read-CreateFolderComponentRows $db @() 'AppIni'
+            if ($missing.Status -ne 'TableAbsent') { throw 'Expected an absent table status' }
+          } finally {
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+            [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+          }
+      - name: Close only the pinned native fixture from the target directory
+        run: |
+          . .\Inventory.ps1
+          . .\TargetProcesses.ps1
+          $targetRoot = Join-Path $env:RUNNER_TEMP 'target app'
+          $otherRoot = Join-Path $env:RUNNER_TEMP 'other app'
+          $null = New-Item -ItemType Directory -Path $targetRoot,$otherRoot
+          $targetExe = Join-Path $targetRoot 'ExpressFixture.exe'
+          $otherExe = Join-Path $otherRoot 'ExpressFixture.exe'
+          Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\ping.exe') -Destination $targetExe
+          Copy-Item -LiteralPath $targetExe -Destination $otherExe
+          $processes = [Collections.Generic.List[object]]::new()
+          try {
+            foreach ($exe in $targetExe,$otherExe) {
+              $processes.Add((Start-Process -FilePath $exe -ArgumentList '-t','127.0.0.1' -WindowStyle Hidden -PassThru))
+            }
+            $item = @{ Root = $targetRoot; Exe = $targetExe; ResourcePaths = @() }
+            $scan = { Get-ExpressProcessSet $item 'Machine' '' }
+            $entries = @(& $scan)
+            if ($entries.Count -ne 1 -or $entries[0].ProcessId -ne $processes[0].Id -or $entries[0].BlockReason) {
+              throw "Unexpected target process set: $($entries | ConvertTo-Json -Compress)"
+            }
+            $events = [Collections.Generic.List[object]]::new()
+            $reason = Close-ExpressProcessSet $entries $scan {
+              param($entry, $method)
+              Invoke-VerifiedExpressProcessAction $item $entry $method 'Machine' ''
+            } { param($event) $events.Add($event) } $true 1
+            if ($reason -or !$processes[0].WaitForExit(3000) -or $processes[1].HasExited) {
+              throw "Native close failed or affected the other directory: $reason"
+            }
+            if (!@($events | Where-Object Method -eq 'Graceful').Count -or
+                !@($events | Where-Object Method -eq 'Force').Count) { throw 'Expected graceful and forced events for the hidden fixture' }
+          } finally {
+            foreach ($fixture in $processes) {
+              try { if (!$fixture.HasExited) { $fixture.Kill() } } finally { $fixture.Dispose() }
+            }
+          }
+      - name: Initialize a native lock and preserve an existing dirty marker
+        run: |
+          . .\Inventory.ps1
+          . .\OperationLock.ps1
+          $lockRoot = Join-Path $env:RUNNER_TEMP 'Express lock fixture'
+          Initialize-ExpressOperationLock $lockRoot
+          $lockFile = Join-Path $lockRoot 'operation.lock'
+          $bytes = [IO.File]::ReadAllBytes($lockFile)
+          if ($bytes.Length -ne 1 -or $bytes[0] -ne 0) { throw 'Expected a clean new lock' }
+          [IO.File]::WriteAllBytes($lockFile, [byte[]]@(1))
+          Initialize-ExpressOperationLock $lockRoot
+          $bytes = [IO.File]::ReadAllBytes($lockFile)
+          if ($bytes.Length -ne 1 -or $bytes[0] -ne 1) { throw 'Existing marker was reset' }
+      - name: Smoke-test native Windows inventory in audit mode
+        run: |
+          $logPath = Join-Path $env:RUNNER_TEMP 'express-audit'
+          & (Join-Path $PSHOME 'powershell.exe') -NoProfile -File .\Remove-Express.ps1 -LogDirectory $logPath
+          $code = $LASTEXITCODE
+          if ($code -notin 0,2) { throw "Audit exit code $code" }
+          $csv = @(Get-ChildItem -LiteralPath $logPath -Filter '*.csv')
+          if ($csv.Count -ne 1) { throw 'Expected one CSV audit log' }
+          $coverage = @(Import-Csv -LiteralPath $csv[0].FullName |
+              Where-Object { $_.Kind -eq 'Coverage' -and $_.Owner -eq 'Machine' -and $_.Action -eq 'Scanned' })
+          if ($coverage.Count -ne 2) { throw 'Expected native audit coverage of both registry views' }
+          exit 0
+      - name: Run audit launcher from a different working directory
+        run: |
+          $launcher = Join-Path (Get-Location) 'Audit.bat'
+          $result = Join-Path (Get-Location) 'Audit.result'
+          Push-Location $env:RUNNER_TEMP
+          try {
+            & $env:ComSpec /d /c ('call "{0}"' -f $launcher)
+            $launcherCode = $LASTEXITCODE
+          } finally { Pop-Location }
+          if ($launcherCode -notin 0,2 -or
+              @(Get-Content -LiteralPath $result)[-1] -ne "ResultCode=$launcherCode") {
+            throw "Unexpected audit package exit code $launcherCode"
+          }
+          exit 0
