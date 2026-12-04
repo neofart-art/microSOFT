@@ -2,10 +2,18 @@ using System.Text.RegularExpressions;
 
 namespace ZimbraInspector;
 
-public sealed record Outcome(string Recipient, string Status, string Explanation, LogEvent? Evidence);
+public sealed record Outcome(string Recipient, string Status, string Explanation, LogEvent? Evidence)
+{
+    public LogEvent? SpamEvidence { get; init; }
+}
 public sealed record Timeline(IReadOnlyList<LogEvent> Events, IReadOnlyList<Outcome> Outcomes)
 {
-    public string Summary => string.Join(" · ", Outcomes.Select(o => $"{o.Recipient} {o.Status}"));
+    public bool Incomplete { get; init; }
+    public string Completeness => Incomplete ? "Неполные данные" : "";
+    public string Sender => Events.Select(e => e.Sender).FirstOrDefault(address => address.Length > 0) ?? "";
+    public string Recipients => string.Join(", ", Outcomes.Select(o => o.Recipient));
+    public string Summary => string.Join(" · ", Outcomes.Select(o => $"{o.Recipient} {o.Status}" +
+        (o.SpamEvidence is null ? "" : ", помечено как спам")));
     public DateTimeOffset? Start => Events.FirstOrDefault()?.Time;
 }
 
@@ -46,8 +54,7 @@ public static class Delivery
         }
         foreach (var life in lives)
         {
-            foreach (var entry in life.Events.Where(e => e.NextQueue.Length > 0 && e.NextQueue != e.Queue &&
-                (e.Component.Contains("amavis", StringComparison.OrdinalIgnoreCase) || IsLocalRelay(e.Raw))))
+            foreach (var entry in life.Events.Where(IsQueueTransition))
             {
                 if (!indexed.TryGetValue((entry.Host, entry.NextQueue), out var alternatives)) continue;
                 var matches = alternatives.Where(next => next != life &&
@@ -79,8 +86,22 @@ public static class Delivery
                 !Match(query.MessageId.Trim('<', '>'), e => e.MessageId) || !Match(query.QueueId, e => e.Queue))
                 continue;
             var recipients = events.SelectMany(e => e.EnvelopeRecipients)
+                .Where(recipient => !events.Any(e => e.OriginalRecipient.Equals(recipient, StringComparison.OrdinalIgnoreCase) &&
+                    e.Recipient.Length > 0 && !e.Recipient.Equals(recipient, StringComparison.OrdinalIgnoreCase)) ||
+                    events.Any(e => e.Recipient.Equals(recipient, StringComparison.OrdinalIgnoreCase) &&
+                        (e.Component.EndsWith("/lmtp", StringComparison.OrdinalIgnoreCase) || !IsLocalRelay(e.Raw) &&
+                        e.Component.EndsWith("/smtp", StringComparison.OrdinalIgnoreCase))))
                 .Distinct(StringComparer.OrdinalIgnoreCase).DefaultIfEmpty("Получатель неизвестен");
-            var outcomes = recipients.Select(r => Resolve(r, events, currentQueue)).ToArray();
+            var outcomes = recipients.Select(r => Resolve(r, events, currentQueue) with
+            {
+                SpamEvidence = events.LastOrDefault(e =>
+                    (e.Raw.Contains("Passed SPAMMY", StringComparison.OrdinalIgnoreCase) ||
+                     e.Raw.Contains("Passed SPAM ", StringComparison.OrdinalIgnoreCase)) &&
+                    (e.EnvelopeRecipients.Contains(r, StringComparer.OrdinalIgnoreCase) ||
+                     e.EnvelopeRecipients.Any(address => events.Any(related =>
+                        related.Recipient.Equals(r, StringComparison.OrdinalIgnoreCase) &&
+                        related.OriginalRecipient.Equals(address, StringComparison.OrdinalIgnoreCase)))))
+            }).ToArray();
             result.Add(new(events, outcomes));
 
             bool Match(string value, Func<LogEvent, string> field) => value.Length == 0 ||
@@ -139,6 +160,9 @@ public static class Delivery
         return historical ?? new(recipient, "Принято, дальнейший результат неизвестен",
             "Нет подтверждения конечной доставки. Проверьте архивы или следующий сервер.", relevant.FirstOrDefault());
     }
+
+    public static bool IsQueueTransition(LogEvent entry) => entry.NextQueue.Length > 0 && entry.NextQueue != entry.Queue &&
+        (entry.Component.Contains("amavis", StringComparison.OrdinalIgnoreCase) || IsLocalRelay(entry.Raw));
 
     private static bool IsLocalRelay(string line) => Regex.IsMatch(line,
         @"\brelay=(?:localhost[\[,:]|[^ ,]*\[(?:127\.|::1\]|0:0:0:0:0:0:0:1\]))",

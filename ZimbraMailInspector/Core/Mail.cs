@@ -31,15 +31,15 @@ public static partial class Mail
     public static string AttachmentName(MimeEntity attachment) =>
         attachment is MimePart part ? part.FileName ?? "Вложение" : "Вложенное письмо.eml";
 
-    public static string Query(string id, string subject, string sender, bool includeMessageId = true)
+    public static string Query(string id, string subject, string sender, bool includeMessageId = true, bool allowPeriodOnly = false, bool headerSender = false)
     {
         if (subject.Length > 200 || subject.Any(char.IsControl)) throw new ArgumentException("Недопустимая тема.");
         static string Phrase(string value) => "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
         var parts = new List<string> { "in:anywhere" };
         if (id.Length > 0 && includeMessageId) parts.Add("#Message-ID:" + Phrase("<" + Transport.MessageId(id) + ">"));
         if (subject.Length > 0) parts.Add("subject:" + Phrase(subject));
-        if (sender.Length > 0) parts.Add("envfrom:" + Phrase(Transport.Address(sender)));
-        if (parts.Count == 1 && includeMessageId) throw new ArgumentException("Укажите Message-ID, тему или отправителя.");
+        if (sender.Length > 0) parts.Add((headerSender ? "from:" : "envfrom:") + Phrase(Transport.Address(sender)));
+        if (parts.Count == 1 && includeMessageId && !allowPeriodOnly) throw new ArgumentException("Укажите Message-ID, тему или отправителя.");
         return string.Join(" ", parts);
     }
 

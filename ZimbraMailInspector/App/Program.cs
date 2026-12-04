@@ -12,7 +12,11 @@ public static class Program
         var window = new MainWindow();
         if (args is ["--smoke"])
             window.ContentRendered += (_, _) => window.Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle,
-                new Action(() => app.Shutdown(0)));
+                new Action(() =>
+                {
+                    try { window.VerifyLayout(); app.Shutdown(0); }
+                    catch (Exception e) { Console.Error.WriteLine(e.Message); app.Shutdown(1); }
+                }));
         return app.Run(window);
     }
 }

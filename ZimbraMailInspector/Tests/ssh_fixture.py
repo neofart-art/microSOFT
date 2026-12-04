@@ -108,8 +108,11 @@ class Fixture(paramiko.ServerInterface):
                       "mailbox.log\t1767225600.0\t75\n")
         elif args[:1] == ["/usr/bin/dd"]:
             assert args[1] in ("if=/var/log/maillog", "if=/opt/zimbra/log/mailbox.log")
-            assert args[2:] == ["iflag=nofollow", "status=none"]
-            stdout = "Jan  1 00:00:00 fixture postfix/qmgr[1]: FIX1: from=<test@example.invalid>\n"
+            assert args[2:4] == ["iflag=nofollow,skip_bytes,count_bytes", "bs=65536"]
+            assert args[6:] == ["status=none"]
+            start, count = [int(arg.split("=")[1]) for arg in args[4:6]]
+            data = "Jan  1 00:00:00 fixture postfix/qmgr[1]: FIX1: from=<test@example.invalid>\n"
+            stdout = data[start:start + count]
         elif args == ["/opt/zimbra/common/sbin/postqueue", "-p"]:
             stdout = "Mail queue is empty\n"
         elif args[:3] == ["/opt/zimbra/bin/zmprov", "-l", "ga"]:
@@ -126,8 +129,13 @@ class Fixture(paramiko.ServerInterface):
             else:
                 status = 1
         elif args[:5] == ["/opt/zimbra/bin/zmmailbox", "-z", "-m", "mail@example.invalid", "search"]:
-            assert args[5:] == ["-t", "message", "-l", "25", "in:anywhere subject:\"тема ' \\\" ; |\"" ]
-            stdout = "num: 1, more: false\n\n1. 41 mess Example Fixture 01/01/26 00:00\n"
+            assert args[5:9] == ["-t", "message", "-l", "25"]
+            if args[9] == "-v":
+                assert args[10:] == ["in:anywhere"]
+                stdout = '{"hits":[{"id":"41","sender":{"address":"test@example.invalid"},"subject":"Fixture","date":1767225600000}]}'
+            else:
+                assert args[9:] == ["in:anywhere subject:\"тема ' \\\" ; |\"" ]
+                stdout = "num: 1, more: false\n\n1. 41 mess Example Fixture 01/01/26 00:00\n"
         elif args == ["/opt/zimbra/bin/zmsoap", "-z", "-m", "mail@example.invalid",
                        "GetMsgRequest/m", "@id=41", "@read=0", "@max=1"]:
             stdout = '<GetMsgResponse xmlns="urn:zimbraMail"><m id="41" l="2"/></GetMsgResponse>'

@@ -110,6 +110,91 @@ var rendered = Mail.Show(mail);
 Check(rendered.Contains("Привет") && rendered.Contains("<script>") && rendered.Contains("исходный текст HTML"), "MIME charset and inert HTML presentation");
 Check(Mail.Anonymize("a@example.invalid 192.0.2.1 a@example.invalid") == "email-1 ip-2 email-1", "consistent export redaction");
 
+// A rotated file named for the next day and a current multi-day file both contain evidence.
+var moscow = SearchPeriod.Zone("");
+var day = new DateTime(2026, 12, 1);
+var from = SearchPeriod.Read(day, "00:00", moscow, false);
+var to = SearchPeriod.Read(day, "23:59", moscow, true);
+Check(from.Offset == TimeSpan.FromHours(3) && to.TimeOfDay == TimeSpan.FromDays(1) - TimeSpan.FromTicks(1),
+    "Moscow default and inclusive calendar day");
+await Reject<ArgumentException>(() => Task.FromResult(SearchPeriod.Read(day, "25:01", moscow, false)),
+    "invalid time", "Введите корректную дату и время");
+await Reject<ArgumentException>(() => Task.Run(() => SearchPeriod.Validate(to, from)),
+    "reversed period", "Конец периода раньше начала");
+await Reject<ArgumentException>(() => Task.Run(() => SearchPeriod.Validate(from, to.AddDays(31))),
+    "period limit", "Период поиска не должен превышать 31 день");
+var deliveryFixture = """
+Dec  1 13:45:17 mail postfix/qmgr[1]: ROOT123: from=<source@example.invalid>
+Dec  1 13:45:17 mail postfix/cleanup[1]: ROOT123: message-id=<unique@example.invalid>
+Dec  1 13:45:22 mail amavis[1]: (001-1) Passed SPAMMY, <source@example.invalid> -> <group@example.invalid>, Queue-ID: ROOT123, Hits: 7.707, queued_as: LOCAL123
+Dec  1 13:45:23 mail postfix/smtp[1]: ROOT123: to=<group@example.invalid>, relay=localhost[127.0.0.1]:10024, status=sent (250 queued as REMOTE123)
+Dec  1 13:45:24 mail postfix/qmgr[1]: ROOT123: removed
+""";
+var branchFixture = """
+Nov 30 18:00:00 mail postfix/qmgr[1]: OLD123: from=<old@example.invalid>
+Dec  1 13:45:21 mail postfix/cleanup[1]: LOCAL123: message-id=<unique@example.invalid>
+Dec  1 13:45:24 mail postfix/cleanup[1]: REMOTE123: message-id=<unique@example.invalid>
+Dec  1 13:45:31 mail postfix/lmtp[1]: LOCAL123: to=<local@example.invalid>, orig_to=<group@example.invalid>, relay=mail[192.0.2.1], status=sent (250 2.1.5 Delivery OK)
+Dec  1 13:45:32 mail postfix/smtp[1]: REMOTE123: to=<external@example.invalid>, orig_to=<group@example.invalid>, relay=mx[192.0.2.2]:25, status=sent (250 accepted)
+Dec  1 13:45:32 mail postfix/qmgr[1]: LOCAL123: removed
+Dec  1 13:47:32 mail postfix/cleanup[1]: LOCAL123: message-id=<unrelated@example.invalid>
+Dec  1 13:47:34 mail postfix/lmtp[1]: LOCAL123: to=<noise@example.invalid>, relay=mail[192.0.2.1], status=sent (250 ok)
+Dec  2 00:00:00 mail postfix/qmgr[1]: NEXT123: from=<next@example.invalid>
+""";
+var noise = string.Concat(Enumerable.Range(0, 31001).Select(index =>
+    $"Dec  1 08:00:00 mail postfix/qmgr[1]: NOISE{index:D5}: from=<other@example.invalid>\n"));
+var nextDay = new DateTime(2026, 12, 2, 0, 0, 0, DateTimeKind.Utc);
+var archive = new RemoteLog("/var/log/zimbra.log-20261202.gz", nextDay, 0);
+var plain = new RemoteLog("/var/log/maillog", nextDay.AddDays(-4), 0);
+var archiveOpens = 0;
+var archiveBytes = Compress(Encoding.UTF8.GetBytes(noise + deliveryFixture + "\n"));
+var plainBytes = Encoding.UTF8.GetBytes(branchFixture + "\n" + deliveryFixture + "\n");
+Task<Stream> OpenDelivery(RemoteLog f, CancellationToken _)
+{
+    if (f == archive) archiveOpens++;
+    return Task.FromResult<Stream>(new MemoryStream(f == archive ? archiveBytes : plainBytes));
+}
+var deliveryOptions = new SearchOptions(from, to, Sender: "source@example.invalid");
+foreach (var criterion in new[]
+{
+    deliveryOptions, deliveryOptions with { Sender = "", Recipient = "group@example.invalid" },
+    deliveryOptions with { Sender = "", QueueId = "ROOT123" },
+    deliveryOptions with { Sender = "", MessageId = "unique@example.invalid" }
+})
+{
+    using var search = new DeliverySearch([archive, plain], criterion, []);
+    if (criterion == deliveryOptions)
+    {
+        await search.ReadAsync(OpenDelivery, moscow, _ => { }, default, byteLimit: 700000);
+        Check(search.CanContinue && search.Incomplete && search.Results().Count == 0,
+            "paused inside gzip before late match stays incomplete");
+        var iterations = 0;
+        while (search.CanContinue && ++iterations < 20)
+            await search.ReadAsync(OpenDelivery, moscow, _ => { }, default, byteLimit: 700000);
+        Check(archiveOpens <= 4 && iterations > archiveOpens, "gzip decoder survives clean continuation without replay");
+    }
+    else
+        await search.ReadAsync(OpenDelivery, moscow, _ => { }, default);
+    var found = search.Results().Single();
+    Check(!search.Incomplete && found.Events.Count(e => e.Raw.Contains("ROOT123: from=")) == 1 &&
+        found.Events.Single(e => e.Raw.Contains("ROOT123: from=")).Sources.Count == 2,
+        "late match retained and deduplicated across ordinary and gzip sources");
+    Check(found.Outcomes.Any(output => output.Recipient == "local@example.invalid" &&
+        output.Status == "Доставлено локально" && output.SpamEvidence is not null) &&
+        found.Outcomes.Any(output => output.Recipient == "external@example.invalid" &&
+        output.Status == "Передано следующему серверу") &&
+        found.Outcomes.All(output => output.Recipient != "noise@example.invalid"),
+        "branch, orig_to, LMTP plus spam and reused queue ID");
+    Check(found.Start?.Offset == TimeSpan.FromHours(3), "delivery results in Moscow time");
+}
+var unavailable = new DeliverySearch([archive], deliveryOptions, ["Источник недоступен"]);
+await unavailable.ReadAsync((_, _) => throw new IOException("fixture"), moscow, _ => { }, default);
+Check(unavailable.Incomplete && unavailable.ReadErrorCount == 1 && unavailable.Results().Count == 0,
+    "read error is not a completed negative");
+var internallyCancelled = new DeliverySearch([archive], deliveryOptions, []);
+await Reject<OperationCanceledException>(() => internallyCancelled.ReadAsync(OpenDelivery, moscow, _ => { }, canceled.Token),
+    "canceled delivery scan retains continuation");
+
 if (args is ["ssh", var keyPath, var portText])
 {
     var profile = new Profile("fixture", "127.0.0.1", int.Parse(portText), "fixture", keyPath, "fixture", "UTC");
@@ -132,6 +217,9 @@ if (args is ["ssh", var keyPath, var portText])
         Check(new StreamReader(remote).ReadToEnd().Contains("postfix"), "SFTP read");
         var items = await client.SearchMailboxAsync("mail@example.invalid", quotedSubject, 0, default);
         Check(items is [{ Id: 41 }], "SSH quoted mailbox search arguments");
+        var structured = await client.SearchMailboxAsync("mail@example.invalid", "in:anywhere", 0, default, structured: true);
+        Check(structured is [{ Id: 41, From: "test@example.invalid", Subject: "Fixture", Date: not null }],
+            "SSH structured mailbox columns");
         Check((await client.MessageFolderAsync("mail@example.invalid", 41, default)) == "/Inbox", "SOAP read=0 and current folder");
         Check(Mail.Parse(await client.MessageAsync("mail@example.invalid", 41, default)).Subject == "Fixture", "SSH EML");
         await Reject<IOException>(() => client.AccountAsync("denied@example.invalid", default), "SSH sudo denied", "Sudo");
@@ -143,7 +231,7 @@ if (args is ["ssh", var keyPath, var portText])
     using var verified = new Transport(profile with { Fingerprint = pin }, "fixture-passphrase",
         (_, _) => throw new Exception("Already pinned."), "fixture-sudo");
     Check((await verified.ConnectAsync(_ => { }, default)).Mailbox, "SSH reconnect with pin and sudo password on stdin");
-    await Reject<IOException>(() => verified.ElevateAsync("wrong-password", default), "sudo wrong password", "Sudo");
+    await Reject<IOException>(() => verified.ElevateAsync("wrong-password", default), "sudo wrong password", "Неверный пароль sudo");
     Check(!verified.IsElevated, "failed elevation does not enable privileged log access");
     var elevated = await verified.ElevateAsync("fixture-sudo", default);
     Check(verified.IsElevated && elevated.Mailbox && elevated.Directory && elevated.Queue, "sudo elevation refreshes capabilities");
@@ -154,7 +242,7 @@ if (args is ["ssh", var keyPath, var portText])
         Check((await new StreamReader(stream).ReadToEndAsync()).Contains("postfix"), "sudo streams protected log");
     await Reject<ArgumentException>(() => verified.OpenLogAsync(new RemoteLog("/etc/shadow", DateTime.UtcNow, 1), default),
         "sudo rejects arbitrary paths");
-    await Reject<IOException>(() => verified.ElevateAsync("wrong-password", default), "failed retry restores verified credentials", "Sudo");
+    await Reject<IOException>(() => verified.ElevateAsync("wrong-password", default), "failed retry restores verified credentials", "Неверный пароль sudo");
     Check(verified.IsElevated && (await verified.QueueAsync(default)).Contains("empty"), "previous sudo session remains usable");
     using var mismatch = new Transport(profile with { Fingerprint = "SHA256:wrong" }, "fixture-passphrase", (_, _) => true);
     await Reject<IOException>(() => mismatch.ConnectAsync(_ => { }, default), "SSH host-key mismatch", "SSH-сервера");

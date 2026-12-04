@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Net.Mail;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,7 +12,10 @@ public sealed record Profile(string Name, string Host, int Port, string User, st
     string ExpectedHost, string Zone, string Fingerprint = "");
 public sealed record RemoteLog(string Path, DateTime ModifiedUtc, long Size);
 public sealed record Capabilities(string Host, string OS, bool Mailbox, bool Directory, bool Queue);
-public sealed record MailItem(int Id, string Summary, string Folder = "");
+public sealed record MailItem(int Id, string Summary, string Folder = "", string From = "", string Subject = "", DateTimeOffset? Date = null)
+{
+    public string DateText => Date?.ToString("dd.MM.yyyy HH:mm:ss zzz") ?? "";
+}
 
 public sealed class Transport : IDisposable
 {
@@ -164,13 +168,14 @@ public sealed class Transport : IDisposable
             " mail zimbraMailForwardingAddress", token);
 
     public async Task<IReadOnlyList<MailItem>> SearchMailboxAsync(string mailbox, string query, int offset,
-        CancellationToken token, bool dumpster = false)
+        CancellationToken token, bool dumpster = false, bool structured = false)
     {
         if (offset is < 0 or > 75 || query.Length is < 1 or > 512 || query.Any(char.IsControl))
             throw new ArgumentException("Достигнут лимит страниц или параметры поиска недопустимы.");
         var response = await RunAsync(Zimbra("/opt/zimbra/bin/zmmailbox") +
             " -z -m " + Quote(Address(mailbox)) + " search " + (dumpster ? "--dumpster " : "") +
-            "-t message -l " + (offset + 25) + " " + Quote(query), token);
+            "-t message -l " + (offset + 25) + (structured ? " -v " : " ") + Quote(query), token);
+        if (structured) return ReadMailboxRows(response, offset);
         var items = new List<MailItem>();
         foreach (var line in response.Split('\n'))
         {
@@ -181,6 +186,35 @@ public sealed class Transport : IDisposable
         if (items.Count == 0 && !Regex.IsMatch(response, @"num:\s*0\b", RegexOptions.IgnoreCase))
             throw new IOException("Формат результатов zmmailbox не распознан.");
         return items.Skip(offset).Take(25).ToArray();
+    }
+
+    private static IReadOnlyList<MailItem> ReadMailboxRows(string response, int offset)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(response);
+            var rows = new List<MailItem>();
+            foreach (var hit in document.RootElement.GetProperty("hits").EnumerateArray().Skip(offset).Take(25))
+            {
+                if (!int.TryParse(hit.GetProperty("id").ToString(), out var id)) continue;
+                var subject = hit.TryGetProperty("subject", out var value) ? value.ToString() : "";
+                var from = "";
+                if (hit.TryGetProperty("sender", out var sender) && sender.ValueKind == JsonValueKind.Object)
+                {
+                    if (sender.TryGetProperty("address", out var address)) from = address.ToString();
+                    else if (sender.TryGetProperty("email", out var email)) from = email.ToString();
+                    else if (sender.TryGetProperty("display", out var display)) from = display.ToString();
+                }
+                DateTimeOffset? when = hit.TryGetProperty("date", out var date) && long.TryParse(date.ToString(), out var millis)
+                    ? DateTimeOffset.FromUnixTimeMilliseconds(millis) : null;
+                rows.Add(new(id, subject, From: from, Subject: subject, Date: when));
+            }
+            return rows;
+        }
+        catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException or ArgumentOutOfRangeException)
+        {
+            throw new IOException("Структурированные результаты zmmailbox не распознаны.");
+        }
     }
 
     public async Task<string> MessageFolderAsync(string mailbox, int id, CancellationToken token)
@@ -242,8 +276,13 @@ public sealed class Transport : IDisposable
                     throw new TimeoutException("Превышено время выполнения команды.");
                 if (remote.ExitStatus == 127 || remote.Error.Contains("command not found", StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Команда отсутствует на сервере.");
+                if (remote.Error.Contains("incorrect password", StringComparison.OrdinalIgnoreCase) ||
+                    remote.Error.Contains("Sorry, try again", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Неверный пароль sudo.");
+                if (remote.Error.Contains("password is required", StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Sudo требует пароль.");
                 if (remote.Error.Contains("sudo", StringComparison.OrdinalIgnoreCase))
-                    throw new IOException("Sudo отказал или требует пароль.");
+                    throw new IOException("Sudo отказал в доступе.");
                 if (remote.ExitStatus is null) throw new SshConnectionException("Сервер завершил канал без кода выхода.");
                 throw new IOException($"Команда завершилась с кодом {remote.ExitStatus}.");
             }
@@ -351,66 +390,57 @@ public sealed class Transport : IDisposable
             Path.GetDirectoryName(log.Path)?.Replace('\\', '/') == pattern[..pattern.LastIndexOf('/')] &&
             IsLogName(pattern, Path.GetFileName(log.Path))))
             throw new ArgumentException("Недопустимый путь к журналу.");
-        if (IsElevated)
-        {
-            // GNU dd refuses symlinks, including a file replaced after listing.
-            var command = Sudo("root", "/usr/bin/dd " + Quote("if=" + log.Path) + " iflag=nofollow status=none");
-            var remote = ssh.CreateCommand("/usr/bin/timeout -k 2s 120s " + command);
-            var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(125));
-            var execution = remote.ExecuteAsync(deadline.Token);
-            try
-            {
-                if (sudoPassword is { } password)
-                {
-                    var bytes = Encoding.UTF8.GetBytes(password + "\n");
-                    try { using var input = remote.CreateInputStream(); await input.WriteAsync(bytes, deadline.Token); }
-                    finally { CryptographicOperations.ZeroMemory(bytes); }
-                }
-                return new CommandLogStream(remote, execution, deadline);
-            }
-            catch { deadline.Cancel(); try { await execution; } catch { } remote.Dispose(); deadline.Dispose(); throw; }
-        }
+        if (IsElevated) return new PrivilegedLogStream(this, log);
         return await sftp.OpenAsync(log.Path, FileMode.Open, FileAccess.Read, token);
     }
 
-    private sealed class CommandLogStream(SshCommand command, Task execution, CancellationTokenSource deadline) : Stream
+    private sealed class PrivilegedLogStream(Transport owner, RemoteLog log) : Stream
     {
+        private const int BlockLimit = 4 * 1024 * 1024;
+        private byte[] block = [];
+        private long blockStart;
+        private long position;
         public override bool CanRead => true;
-        public override bool CanSeek => false;
+        public override bool CanSeek => true;
         public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Length => log.Size;
+        public override long Position { get => position; set => Seek(value, SeekOrigin.Begin); }
         public override int Read(byte[] buffer, int offset, int count) =>
             ReadAsync(buffer.AsMemory(offset, count)).AsTask().GetAwaiter().GetResult();
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
             ReadAsync(buffer.AsMemory(offset, count), token).AsTask();
         public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
         {
-            if (buffer.Length == 0) return 0;
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, cancellationToken);
-            var count = await command.OutputStream.ReadAsync(buffer, linked.Token);
-            if (count == 0)
+            if (buffer.Length == 0 || position >= Length) return 0;
+            if (position < blockStart || position >= blockStart + block.Length)
             {
-                await execution;
-                if (command.ExitStatus != 0) throw new IOException("Не удалось прочитать журнал через sudo; код " + command.ExitStatus + ".");
+                var count = (int)Math.Min(BlockLimit, Length - position);
+                var command = owner.Sudo("root", "/usr/bin/dd " + Quote("if=" + log.Path) +
+                    FormattableString.Invariant($" iflag=nofollow,skip_bytes,count_bytes bs=65536 skip={position} count={count} status=none"));
+                block = await owner.ReadCommandAsync(command, count, cancellationToken);
+                if (block.Length != count) throw new IOException("Журнал изменился после получения списка файлов.");
+                blockStart = position;
             }
-            return count;
+            var begin = (int)(position - blockStart);
+            var take = Math.Min(buffer.Length, block.Length - begin);
+            block.AsMemory(begin, take).CopyTo(buffer);
+            position += take;
+            return take;
         }
-        protected override void Dispose(bool disposing)
+        public override long Seek(long offset, SeekOrigin origin)
         {
-            if (disposing)
+            var next = origin switch
             {
-                deadline.Cancel();
-                // Observe completion even when the caller stopped at its scan limit.
-                _ = execution.ContinueWith(t => { _ = t.Exception; }, TaskContinuationOptions.OnlyOnFaulted);
-                command.Dispose();
-                deadline.Dispose();
-            }
-            base.Dispose(disposing);
+                SeekOrigin.Begin => offset,
+                SeekOrigin.Current => position + offset,
+                SeekOrigin.End => Length + offset,
+                _ => throw new ArgumentOutOfRangeException(nameof(origin))
+            };
+            if (next < 0) throw new IOException("Недопустимая позиция журнала.");
+            position = next;
+            return position;
         }
         public override void Flush() { }
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }

@@ -20,15 +20,15 @@ public partial class MainWindow : Window
     private Transport? transport;
     private Capabilities? capabilities;
     private Profile? savedProfile;
-    private TimeZoneInfo serverZone = TimeZoneInfo.Utc;
+    private TimeZoneInfo serverZone = SearchPeriod.Zone(null);
     private CancellationTokenSource? active;
     private bool closeRequested;
     private bool disconnectRequested;
-    private SearchOptions? lastSearch, lastLogSearch;
-    private string[]? lastPatterns, lastLogPatterns;
-    private List<RemoteLog>? searchFiles, logFiles;
-    private int searchNext, logNext;
-    private ScanResult? accumulatedSearch;
+    private SearchOptions? lastLogSearch;
+    private List<RemoteLog>? logFiles;
+    private int logNext;
+    private DeliverySearch? deliverySearch;
+    private string? actualHost;
     private byte[]? eml;
     private string? resolvedMailbox;
     private (string Query, string Id, string Sender, string Recipient, DateTimeOffset Start, DateTimeOffset End, bool Dumpster)? mailboxSearch;
@@ -43,8 +43,6 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        End.Text = DateTime.UtcNow.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
-        Start.Text = DateTime.UtcNow.AddDays(-1).ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture);
         try
         {
             if (File.Exists(ProfileFile) && JsonSerializer.Deserialize<StoredProfile>(File.ReadAllText(ProfileFile)) is { Profile: not null, Pins: not null } stored)
@@ -57,12 +55,40 @@ public partial class MainWindow : Window
                 Port.Text = p.Port.ToString(CultureInfo.InvariantCulture);
                 User.Text = p.User;
                 ExpectedHost.Text = p.ExpectedHost;
-                Zone.Text = p.Zone;
+                Zone.Text = string.IsNullOrWhiteSpace(p.Zone) ? SearchPeriod.DefaultZone : p.Zone;
                 KeyPath.Text = p.KeyPath;
             }
         }
         catch (Exception e) when (e is IOException or JsonException or UnauthorizedAccessException)
         { Status.Text = "Локальный профиль недоступен."; }
+        try { ApplyZone(reset: true); }
+        catch (TimeZoneNotFoundException) { Status.Text = "Проверьте часовой пояс сохранённого профиля."; }
+    }
+
+    internal void VerifyLayout()
+    {
+        ConnectionSettings.Visibility = Visibility.Collapsed;
+        Status.Text = "Поиск не завершён · лимит порции. Продолжение с очередной строки.";
+        foreach (var size in new[] { (1140d, 820d), (760d, 590d), (540d, 450d) })
+        {
+            Width = size.Item1;
+            Height = size.Item2;
+            foreach (var index in new[] { 0, 2 })
+            {
+                Tabs.SelectedIndex = index;
+                UpdateLayout();
+                var table = index == 0 ? Traces : MailboxItems;
+                if (table.ActualWidth < 200 || table.ActualHeight < 18)
+                    throw new InvalidOperationException("Недостаточно места для таблицы результатов.");
+            }
+        }
+        foreach (var picker in new[] { DeliveryPeriod, MailboxPeriod, LogPeriod })
+        {
+            picker.SetDays(-1, -1);
+            var (start, end) = picker.Read();
+            if (start.Offset != TimeSpan.FromHours(3) || end.TimeOfDay != TimeSpan.FromDays(1) - TimeSpan.FromTicks(1))
+                throw new InvalidOperationException("Дата или часовой пояс элемента периода неверны.");
+        }
     }
 
     protected override void OnClosing(System.ComponentModel.CancelEventArgs e)
@@ -108,9 +134,9 @@ public partial class MainWindow : Window
                 UnauthorizedAccessException => "Нет прав на чтение или запись локального файла.",
                 _ => "Операция завершилась ошибкой."
             };
-            Log(id, name, e.GetType().Name, timer);
+            Log(id, name, Status.Text, timer);
             if (transport is { IsConnected: false })
-                ConnectionState.Text = "Связь с SSH потеряна · подключитесь повторно";
+                ConnectionState.Text = $"{actualHost} · связь с SSH потеряна · подключитесь повторно";
         }
         finally
         {
@@ -145,8 +171,9 @@ public partial class MainWindow : Window
         var endpoint = $"{host}:{port}";
         var fingerprint = pins.GetValueOrDefault(endpoint, "");
         var profile = new Profile(ProfileName.Text.Trim(), host, port, user, KeyPath.Text.Trim(),
-            ExpectedHost.Text.Trim(), Zone.Text.Trim(), fingerprint);
-        try { serverZone = TimeZoneInfo.FindSystemTimeZoneById(profile.Zone); }
+            ExpectedHost.Text.Trim(), string.IsNullOrWhiteSpace(Zone.Text) ? SearchPeriod.DefaultZone : Zone.Text.Trim(), fingerprint);
+        Zone.Text = profile.Zone;
+        try { ApplyZone(); }
         catch (TimeZoneNotFoundException) { throw new ArgumentException("Укажите допустимый часовой пояс, например UTC или Europe/Moscow."); }
         var sudo = SudoPassword.Password;
         SudoPassword.Clear();
@@ -169,9 +196,10 @@ public partial class MainWindow : Window
             transport = candidate;
             capabilities = result.access;
             var (files, warnings) = result.logs;
-            var state = result.access.Mailbox && result.access.Directory && result.access.Queue && warnings.Count == 0
-                ? "Доступ по проверенным операциям" : "Частичный доступ";
-            ConnectionState.Text = $"{result.access.Host} · {profile.User} · {state}";
+            actualHost = result.access.Host;
+            ConnectionState.Text = $"{actualHost} · SSH подключён · sudo не проверен";
+            ConnectionSettings.Visibility = Visibility.Collapsed;
+            ConnectionAccess.Text = AccessSummary(result.access, files.Count);
             Status.Text = $"{result.access.OS}. Журналы: {files.Count}. Ящики: {Yes(result.access.Mailbox)}. " +
                 $"Каталог: {Yes(result.access.Directory)}. Очередь: {Yes(result.access.Queue)}. " + string.Join(" ", warnings);
             Log(connectionId, "Проверка доступов", $"журналы {files.Count}, ящики {Yes(result.access.Mailbox)}, каталог {Yes(result.access.Directory)}, очередь {Yes(result.access.Queue)}", timer);
@@ -206,10 +234,14 @@ public partial class MainWindow : Window
             }, token);
             capabilities = result.access;
             // Invalidate prior source lists so searches use the newly verified access.
-            searchFiles = logFiles = null;
-            searchNext = logNext = 0;
-            accumulatedSearch = null;
-            ConnectionState.Text = $"{result.access.Host} · SSH подключён · sudo подтверждён";
+            logFiles = null;
+            logNext = 0;
+            deliverySearch?.Dispose();
+            deliverySearch = null;
+            ResumeDelivery.IsEnabled = false;
+            ConnectionState.Text = $"{actualHost} · SSH подключён · sudo подтверждён";
+            ConnectionSettings.Visibility = Visibility.Collapsed;
+            ConnectionAccess.Text = AccessSummary(result.access, result.logs.Files.Count);
             Status.Text = $"Журналы: {result.logs.Files.Count}. Ящики: {Yes(result.access.Mailbox)}. " +
                 $"Каталог: {Yes(result.access.Directory)}. Очередь: {Yes(result.access.Queue)}. " +
                 string.Join(" ", result.logs.Warnings);
@@ -218,9 +250,12 @@ public partial class MainWindow : Window
         {
             password = "";
             if (session.IsElevated)
-                ConnectionState.Text = "SSH подключён · sudo подтверждён";
+                ConnectionState.Text = $"{actualHost} · SSH подключён · sudo подтверждён";
         }
     });
+
+    private static string AccessSummary(Capabilities access, int files) =>
+        $"Журналы: {files} · Ящики: {Yes(access.Mailbox)} · Каталог: {Yes(access.Directory)} · Очередь: {Yes(access.Queue)}";
 
     private static string Yes(bool value) => value ? "доступно" : "недоступно";
     private void Cancel(object sender, RoutedEventArgs e) => active?.Cancel();
@@ -232,10 +267,14 @@ public partial class MainWindow : Window
 
     private void ClearConnection()
     {
+        deliverySearch?.Dispose();
         transport?.Dispose();
         transport = null;
         capabilities = null;
+        actualHost = null;
         ConnectionState.Text = "SSH отключён";
+        ConnectionAccess.Text = "";
+        ConnectionSettings.Visibility = Visibility.Visible;
         Status.Text = "";
         Traces.ItemsSource = null;
         LogGrid.ItemsSource = null;
@@ -247,110 +286,167 @@ public partial class MainWindow : Window
         eml = null;
         resolvedMailbox = null;
         mailboxSearch = null;
-        searchFiles = logFiles = null;
-        searchNext = logNext = 0;
-        accumulatedSearch = null;
+        logFiles = null;
+        logNext = 0;
+        deliverySearch = null;
+        ResumeDelivery.IsEnabled = false;
+        Explanation.Clear();
     }
 
-    private (DateTimeOffset Start, DateTimeOffset End) Period()
+    private void ApplyZone(bool reset = false)
     {
-        DateTimeOffset Read(string value)
-        {
-            if (!DateTime.TryParseExact(value.Trim(), "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture,
-                DateTimeStyles.None, out var time) || serverZone.IsInvalidTime(time) || serverZone.IsAmbiguousTime(time))
-                throw new ArgumentException("Введите однозначное местное время в формате ГГГГ-ММ-ДД ЧЧ:ММ.");
-            return new(time, serverZone.GetUtcOffset(time));
-        }
-        var start = Read(Start.Text);
-        var end = Read(End.Text);
-        if (end < start || end - start > TimeSpan.FromDays(31)) throw new ArgumentException("Укажите период до 31 дня.");
-        return (start, end);
+        var zone = SearchPeriod.Zone(Zone.Text);
+        reset |= zone.Id != serverZone.Id;
+        serverZone = zone;
+        DeliveryPeriod.SetZone(zone, reset);
+        MailboxPeriod.SetZone(zone, reset);
+        LogPeriod.SetZone(zone, reset);
     }
 
-    private async void Search(object sender, RoutedEventArgs e) => await Find(false, false);
-    private async void ReadLogs(object sender, RoutedEventArgs e) => await Find(true, false);
-    private async void Continue(object sender, RoutedEventArgs e) => await Find(false, true);
-    private async void ContinueLogs(object sender, RoutedEventArgs e) => await Find(true, true);
+    private void ToggleConnection(object sender, RoutedEventArgs e) =>
+        ConnectionSettings.Visibility = ConnectionSettings.Visibility == Visibility.Visible ? Visibility.Collapsed : Visibility.Visible;
 
-    private Task Find(bool raw, bool resume) => Operate(raw ? "Чтение журналов" : "Поиск письма", async token =>
+    private async void Search(object sender, RoutedEventArgs e) => await FindDelivery(false);
+    private async void Continue(object sender, RoutedEventArgs e) => await FindDelivery(true);
+
+    private Task FindDelivery(bool resume) => Operate("Проверка доставки", async token =>
     {
         var session = transport ?? throw new InvalidOperationException("Сначала подключитесь по SSH.");
-        var (start, end) = Period();
-        var sources = new[] { ZimbraLog, MailLog, MailboxLog, NginxLog };
-        var patterns = Transport.DefaultPatterns.Where((_, index) => sources[index].IsChecked == true).ToArray();
-        if (patterns.Length == 0) throw new ArgumentException("Выберите журнал.");
-        var query = new SearchOptions(start, end, raw ? "" : Sender.Text.Trim(), raw ? "" : Recipient.Text.Trim(),
-            raw ? "" : Id.Text.Trim(), raw ? "" : QueueId.Text.Trim(), raw, LogFilter.Text.Trim(), Subject.Text.Trim());
-        var next = raw ? logNext : searchNext;
-        var cached = raw ? logFiles : searchFiles;
+        var zone = serverZone;
+        if (!resume)
+        {
+            var (start, end) = DeliveryPeriod.Read();
+            var query = new SearchOptions(start, end, Sender.Text.Trim(), Recipient.Text.Trim(),
+                Id.Text.Trim(), QueueId.Text.Trim());
+            _ = new DeliverySearch([], query, []);
+            deliverySearch?.Dispose();
+            deliverySearch = null;
+            ResumeDelivery.IsEnabled = false;
+            Traces.ItemsSource = null;
+            var (files, warnings) = await Task.Run(() => session.LogsAsync(Transport.DefaultPatterns.Take(2), token), token);
+            deliverySearch = new(files, query, warnings);
+        }
+        var search = deliverySearch ?? throw new InvalidOperationException("Сначала начните поиск.");
+        var requested = $"Период: {search.Query.Start:dd.MM.yyyy HH:mm zzz} — {search.Query.End:dd.MM.yyyy HH:mm zzz}.";
+        ResumeDelivery.IsEnabled = false;
+        var cancelled = false;
+        var queue = "";
+        var queueIssue = "";
+        try
+        {
+            await Task.Run(() => search.ReadAsync(session.OpenLogAsync, zone, progress =>
+                Dispatcher.BeginInvoke(() => Status.Text =
+                    $"Поиск выполняется · {(progress.Linking ? "связи" : "совпадения")} · {progress.File}\n" +
+                    $"Прочитано файлов за проходы: {progress.Files} · {progress.Bytes / 1048576d:F1} МиБ · совпавших событий: {progress.Matches}\n{requested}"), token), token);
+            if (!search.CanContinue && capabilities?.Queue == true && search.EvidenceCount > 0)
+            {
+                try { queue = await Task.Run(() => session.QueueAsync(token), token); }
+                catch (Exception ex) when (ex is IOException or TimeoutException or Renci.SshNet.Common.SshException)
+                { queueIssue = "Актуальная очередь недоступна."; }
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            cancelled = true;
+        }
+        finally
+        {
+            ResumeDelivery.IsEnabled = search.CanContinue;
+        }
+        var traces = await Task.Run(() => search.Results(queue));
+        Traces.ItemsSource = traces;
+        var state = cancelled ? "Поиск отменён" : search.CanContinue ? "Поиск не завершён" :
+            search.ReadErrorCount > 0 ? $"Поиск не завершён · ошибка чтения ({search.ReadErrorCount})" :
+            search.Incomplete ? "Поиск не завершён · часть источников недоступна или ограничена" :
+            traces.Count == 0 ? "Поиск завершён · совпадений нет в проверенных источниках" : "Поиск завершён";
+        Status.Text = $"{state}. Писем: {traces.Count}. {search.PauseReason} {queueIssue}\n{requested}\n" +
+            $"Проверенные файлы: {(search.SourceSummary.Length == 0 ? "нет полностью прочитанных" : search.SourceSummary)}. " +
+            string.Join(" ", search.Warnings);
+        if (!search.CanContinue && traces.Count == 0)
+            Status.Text += " Для проверки содержимого выберите «Найти в ящике».";
+        if (cancelled) Log(Guid.NewGuid().ToString("N")[..8], "Проверка доставки", "Поиск отменён");
+    });
+
+    private async void ReadLogs(object sender, RoutedEventArgs e) => await ReadLogPage(false);
+    private async void ContinueLogs(object sender, RoutedEventArgs e) => await ReadLogPage(true);
+
+    private Task ReadLogPage(bool resume) => Operate("Чтение журналов", async token =>
+    {
+        var session = transport ?? throw new InvalidOperationException("Сначала подключитесь по SSH.");
+        var zone = serverZone;
+        SearchOptions query;
         if (resume)
         {
-            if (next == 0 || cached is null) throw new InvalidOperationException("Следующих файлов нет.");
-            query = (raw ? lastLogSearch : lastSearch)! with { SkipFiles = next };
-            patterns = (raw ? lastLogPatterns : lastPatterns)!;
-        }
-        var queueAllowed = !raw && capabilities?.Queue == true;
-        var previousSearch = !raw && resume ? accumulatedSearch : null;
-        var result = await Task.Run(async () =>
-        {
-            var (files, warnings) = resume ? (cached!, new List<string>()) : await session.LogsAsync(patterns, token);
-            files = files.Where(file => file.ModifiedUtc >= query.Start.UtcDateTime.AddDays(-2)).ToList();
-            var scan = await Logs.ScanAsync(files, session.OpenLogAsync, query, serverZone, warnings,
-                count => Dispatcher.BeginInvoke(() => Status.Text = $"Прочитано файлов: {count}"), token);
-            if (previousSearch is not null) scan = Logs.Combine(previousSearch, scan);
-            var queue = "";
-            if (queueAllowed)
-            {
-                try { queue = await session.QueueAsync(token); }
-                catch (Exception ex) when (ex is IOException or TimeoutException or Renci.SshNet.Common.SshException)
-                {
-                    scan = scan with { Warnings = [..scan.Warnings, "Не удалось прочитать текущую очередь."] };
-                }
-            }
-            return (files, scan, traces: raw ? null : Delivery.Trace(scan, query, queue));
-        }, token);
-        if (raw)
-        {
-            logNext = result.scan.NextFile;
-            logFiles = result.files;
-            lastLogSearch = query;
-            lastLogPatterns = patterns;
-            LogGrid.ItemsSource = result.scan.Events;
+            if (logNext == 0 || lastLogSearch is null) throw new InvalidOperationException("Следующих файлов нет.");
+            query = lastLogSearch with { SkipFiles = logNext };
         }
         else
         {
-            accumulatedSearch = result.scan;
-            searchNext = result.scan.NextFile;
-            searchFiles = result.files;
-            lastSearch = query;
-            lastPatterns = patterns;
-            Traces.ItemsSource = result.traces;
+            var (start, end) = LogPeriod.Read();
+            query = new(start, end, Raw: true, Filter: LogFilter.Text.Trim());
         }
-        var count = raw ? result.scan.Events.Count : result.traces!.Count;
-        var zero = count == 0 ? "Не найдено в проверенных источниках. " : "";
-        Status.Text = $"{zero}Результатов: {count}. Прочитано файлов: {result.scan.ReadFiles}. " +
-            $"Время записей: {result.scan.First:yyyy-MM-dd HH:mm zzz} — {result.scan.Last:yyyy-MM-dd HH:mm zzz}. " +
-            (result.scan.Warnings.Count == 0 ? "" : "Неполные данные или ограничения. " + string.Join(" ", result.scan.Warnings));
+        var sources = new[] { ZimbraLog, MailLog, MailboxLog, NginxLog };
+        var patterns = Transport.DefaultPatterns.Where((_, index) => sources[index].IsChecked == true).ToArray();
+        if (patterns.Length == 0 && !resume) throw new ArgumentException("Выберите журнал.");
+        var cached = logFiles;
+        var result = await Task.Run(async () =>
+        {
+            var (files, warnings) = resume ? (cached!, new List<string>()) : await session.LogsAsync(patterns, token);
+            var scan = await Logs.ScanAsync(files, session.OpenLogAsync, query, zone, warnings,
+                count => Dispatcher.BeginInvoke(() => Status.Text = $"Прочитано файлов: {count}"), token);
+            return (files, scan);
+        }, token);
+        logNext = result.scan.NextFile;
+        logFiles = result.files;
+        lastLogSearch = query;
+        LogGrid.ItemsSource = result.scan.Events.Select(entry => entry with
+        { Time = TimeZoneInfo.ConvertTime(entry.Time, zone) }).ToArray();
+        Status.Text = $"Записей: {result.scan.Events.Count}. Прочитано файлов: {result.scan.ReadFiles}. " +
+            string.Join(" ", result.scan.Warnings);
     });
 
     private static string Describe(Timeline trace)
     {
-        var outcomes = trace.Outcomes.Select(o => $"{o.Recipient} · {o.Status}\n{o.Explanation}\n{o.Evidence?.Source}\n{o.Evidence?.Raw}");
-        var events = trace.Events.Select(e => $"{e.Time:yyyy-MM-dd HH:mm:ss zzz} · {e.Source}\n{Delivery.DescribeLog(e)}\n{e.Raw}\n{e.Context}");
-        return string.Join("\n\n", outcomes.Concat(events));
+        var events = trace.Events.Select(e =>
+            $"{e.Time:dd.MM.yyyy HH:mm:ss zzz} · {e.Source}\n" +
+            $"Queue ID: {e.Queue}   Message-ID: {e.MessageId}\n" +
+            $"SMTP-отправитель: {e.Sender}   Исходный получатель: {e.OriginalRecipient}   Получатель SMTP: {e.Recipient}\n" +
+            $"{Delivery.DescribeLog(e)}\n{e.Raw}\n{e.Context}");
+        return string.Join("\n\n", trace.Outcomes.Select(OutcomeText).Concat(events));
     }
+
+    private static string OutcomeText(Outcome outcome) => $"{outcome.Recipient} · {outcome.Status}" +
+        (outcome.SpamEvidence is null ? "" : ", помечено как спам") + $"\n{outcome.Explanation}" +
+        (outcome.Evidence is { } evidence ? $"\nПодтверждение: {evidence.Time:HH:mm:ss zzz}, {evidence.Source}\n{evidence.Raw}" : "") +
+        (outcome.SpamEvidence is { } spam ? $"\nПодтверждение отметки: {spam.Raw}" : "");
 
     private void TraceSelected(object sender, SelectionChangedEventArgs e)
     {
-        if (Traces.SelectedItem is not Timeline trace) return;
+        if (Traces.SelectedItem is not Timeline trace)
+        {
+            Evidence.Clear();
+            Explanation.Clear();
+            return;
+        }
         Evidence.Text = Describe(trace);
-        var recipient = trace.Outcomes.FirstOrDefault()?.Recipient;
-        if (recipient?.Contains('@') == true) MailboxAddress.Text = recipient;
+        Explanation.Text = string.Join("\n\n", trace.Outcomes.Select(outcome => $"{outcome.Recipient} · {outcome.Status}" +
+            (outcome.SpamEvidence is null ? "" : ", помечено как спам") + $"\n{outcome.Explanation}"));
     }
 
-    private void OpenTimeline(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    private void CopyDetails(object sender, RoutedEventArgs e)
     {
-        if (Traces.SelectedItem is Timeline) Tabs.SelectedItem = MessageTab;
+        if (Evidence.Text.Length > 0) Clipboard.SetText(Evidence.Text);
+    }
+
+    private void OpenTimeline(object sender, RoutedEventArgs e)
+    {
+        var trace = Traces.SelectedItem as Timeline;
+        var local = trace?.Outcomes.FirstOrDefault(outcome => outcome.Status == "Доставлено локально")?.Recipient;
+        MailboxAddress.Text = local ?? Recipient.Text.Trim();
+        MailboxSender.Text = Sender.Text.Trim();
+        MailboxId.Text = trace?.Events.FirstOrDefault(line => line.MessageId.Length > 0)?.MessageId ?? Id.Text.Trim();
+        MailboxPeriod.CopyFrom(DeliveryPeriod);
+        Tabs.SelectedItem = MessageTab;
     }
 
     private void LogSelected(object sender, SelectionChangedEventArgs e)
@@ -366,19 +462,19 @@ public partial class MainWindow : Window
     {
         var session = transport ?? throw new InvalidOperationException("Сначала подключитесь по SSH.");
         if (capabilities?.Mailbox != true) throw new InvalidOperationException("Команда zmmailbox недоступна.");
-        var mailbox = Transport.Address(MailboxAddress.Text.Trim());
-        var id = Id.Text.Trim();
-        if (id.Length == 0 && Traces.SelectedItem is Timeline trace)
-            id = trace.Events.FirstOrDefault(line => line.MessageId.Length > 0)?.MessageId ?? "";
-        var sender = Sender.Text.Trim();
+        var mailbox = next
+            ? resolvedMailbox ?? throw new InvalidOperationException("Сначала выполните поиск в ящике.")
+            : Transport.Address(MailboxAddress.Text.Trim());
+        var id = MailboxId.Text.Trim();
+        var sender = MailboxSender.Text.Trim();
+        var zone = serverZone;
         var subject = Subject.Text.Trim();
-        var recipient = Recipient.Text.Trim();
-        var (start, end) = Period();
+        var recipient = mailbox;
+        var (start, end) = next ? default : MailboxPeriod.Read();
         var options = next ? mailboxSearch ?? throw new InvalidOperationException("Сначала выполните поиск в ящике.")
-            : (Query: Mail.Query(id, subject, sender), Id: id, Sender: sender, Recipient: recipient, Start: start, End: end, Dumpster: Dumpster.IsChecked == true);
+            : (Query: Mail.Query(id, subject, sender, allowPeriodOnly: true, headerSender: true), Id: id, Sender: sender, Recipient: recipient, Start: start, End: end, Dumpster: Dumpster.IsChecked == true);
         var offset = next ? mailboxOffset + 25 : 0;
         var directory = capabilities?.Directory == true;
-        var priorMailbox = resolvedMailbox;
         if (!next)
         {
             MailboxItems.ItemsSource = null;
@@ -390,8 +486,7 @@ public partial class MainWindow : Window
         MessageText.Clear();
         var result = await Task.Run(async () =>
         {
-            if (next) mailbox = priorMailbox!;
-            else if (directory)
+            if (!next && directory)
             {
                 string account;
                 try { account = await session.AccountAsync(mailbox, token); }
@@ -408,21 +503,23 @@ public partial class MainWindow : Window
             }
             var dates = " after:" + options.Start.AddDays(-1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture) +
                 " before:" + options.End.AddDays(1).ToString("MM/dd/yyyy", CultureInfo.InvariantCulture);
-            var items = await session.SearchMailboxAsync(mailbox, options.Query + dates, offset, token, options.Dumpster);
+            var items = await session.SearchMailboxAsync(mailbox, options.Query + dates, offset, token, options.Dumpster, structured: true);
             string? fallback = null;
             if (!next && items.Count == 0 && options.Id.Length > 0)
             {
-                fallback = Mail.Query("", subject, sender, includeMessageId: false);
-                items = await session.SearchMailboxAsync(mailbox, fallback + dates, offset, token, options.Dumpster);
+                fallback = Mail.Query("", subject, sender, includeMessageId: false, headerSender: true);
+                items = await session.SearchMailboxAsync(mailbox, fallback + dates, offset, token, options.Dumpster, structured: true);
             }
             return (mailbox, items, fallback);
         }, token);
         resolvedMailbox = result.mailbox;
         mailboxSearch = result.fallback is null ? options : options with { Query = result.fallback };
         mailboxOffset = offset;
-        MailboxItems.ItemsSource = result.items;
-        Status.Text = $"Ящик {resolvedMailbox}, страница {offset / 25 + 1}. Кандидатов: {result.items.Count}. " +
-            (result.items.Count == 0 ? "Письмо может отсутствовать в ящике. Текст и вложения из журналов восстановить нельзя."
+        var matching = result.items.Where(item => item.Date is null || item.Date >= options.Start && item.Date <= options.End)
+            .Select(item => item with { Date = item.Date is { } date ? TimeZoneInfo.ConvertTime(date, zone) : null }).ToArray();
+        MailboxItems.ItemsSource = matching;
+        Status.Text = $"Ящик {resolvedMailbox}, страница {offset / 25 + 1}. Писем за период на странице: {matching.Length}. " +
+            (matching.Length == 0 ? "На этой странице совпадений за период нет."
                 : "Откройте кандидата, чтобы сверить заголовки и время.") +
             (result.fallback is null ? "" : " Индекс Message-ID не дал совпадений, показаны кандидаты по остальным условиям.");
     });
@@ -456,7 +553,7 @@ public partial class MainWindow : Window
             if (message.Date < options.Start || message.Date > options.End)
                 notes.Add("Дата заголовка вне периода поиска.");
             if (options.Sender.Length > 0 && !message.From.Mailboxes.Any(address => address.Address.Equals(options.Sender, StringComparison.OrdinalIgnoreCase)))
-                notes.Add("From отличается от envelope sender.");
+                notes.Add("Заголовок From отличается от условия поиска.");
             if (options.Recipient.Length > 0 && !message.To.Mailboxes.Concat(message.Cc.Mailboxes)
                 .Any(address => address.Address.Equals(options.Recipient, StringComparison.OrdinalIgnoreCase)))
                 notes.Add("To и Cc отличаются от envelope recipient.");
@@ -492,6 +589,7 @@ public partial class MainWindow : Window
         eml = null;
         Attachments.ItemsSource = null;
         MessageText.Text = result;
+        Tabs.SelectedItem = MessageTab;
         Status.Text = "Показан текст из снимка текущей очереди.";
     });
 
