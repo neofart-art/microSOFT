@@ -66,9 +66,33 @@ PASS Timeout exit code
 PASS Launch exception recorded
 PASS Partial exit code
 PASS Successful exit code
+PASS Underscored Corporate registration
+PASS Underscored Corporate with suffix
+PASS Unrelated Corporate-like name
+PASS Underscored Corporate product identity
+PASS MSI three-field version matches the binary build
+PASS Corporate three-field version matches the binary build
+PASS Conflicting explicit MSI build rejected
+PASS Conflicting MSI patch rejected
+PASS No InstallLocation needed with a registered component key file
+PASS Reports the file that anchors the registered component
+PASS Reports owning MSI component GUID
+PASS Complete file component inventory
+PASS A plausible executable cannot replace MSI path proof
+PASS Unexpected registered key filename rejected
+PASS Corporate executable resolved from its own component
+PASS Reviewed ordinary MSI eligible beside a disjoint Corporate installation
+PASS Audit reports checked distinct MSI resources
+PASS Corporate four-field build is preserved
+PASS File below Corporate root blocks ordinary removal
+PASS Shared GUID blocks removal despite distinct folders
+PASS Unregistered or unresolved Corporate blocks removal
+PASS Non-file resources require explicit package review
+PASS Inventory does not assign to the read-only HOME variable
 PASS Parse Initialize-ExpressLock.ps1
 PASS Parse Inventory.ps1
+PASS Parse MsiEvidence.ps1
 PASS Parse Policy.ps1
 PASS Parse Remove-Express.ps1
 PASS Parse Test-Express.ps1
-TOTAL 67 passed.
+TOTAL 91 passed.

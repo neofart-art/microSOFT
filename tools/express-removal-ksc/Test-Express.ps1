@@ -97,6 +97,86 @@ $r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSam
 Assert-Equal $r.Action Error 'Launch exception recorded'
 Assert-Equal (Get-ExpressExitCode @([pscustomobject]@{ Action = 'Busy'; Plan = 'Remove' })) 2 'Partial exit code'
 Assert-Equal (Get-ExpressExitCode @([pscustomobject]@{ Action = 'Removed'; Plan = 'Remove' })) 0 'Successful exit code'
+Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate' @()) $true 'Underscored Corporate registration'
+Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate (x64)' @()) $true 'Underscored Corporate with suffix'
+Assert-Equal (Test-ExpressCandidateName 'eXpress_Corporate Tools' @()) $false 'Unrelated Corporate-like name'
+Assert-Equal (Test-CorporateLabel 'eXpress_Corporate') $true 'Underscored Corporate product identity'
+Assert-Equal (Test-MsiFileVersion '3.67.45' '3.67.45.56050') $true 'MSI three-field version matches the binary build'
+Assert-Equal (Test-MsiFileVersion '3.78.62' '3.78.62.63106') $true 'Corporate three-field version matches the binary build'
+Assert-Equal (Test-MsiFileVersion '3.78.62.1' '3.78.62.63106') $false 'Conflicting explicit MSI build rejected'
+Assert-Equal (Test-MsiFileVersion '3.78.61' '3.78.62.63106') $false 'Conflicting MSI patch rejected'
+
+# Isolate Windows file paths for these tests so the same fixtures run on Windows PowerShell 5.1 and Linux.
+& {
+    function Get-SafeLocalPath([string]$Path) {
+        if ($Path -match '\A[A-Z]:\\') { $Path }
+    }
+    $publicId = '{00000000-0000-4000-8000-000000000001}'
+    $corporateId = '{00000000-0000-4000-8000-000000000002}'
+    $publicRoot = 'C:\Program Files\eXpress'
+    $corporateRoot = 'C:\Program Files\eXpress_Corporate'
+    $publicComponents = ,@('AppComponent', $publicId, 'KeyFile')
+    $publicFiles = @( @('KeyFile', 'AppComponent', 'helper.dll'), @('MainFile', 'AppComponent', 'EXPRES~1.EXE|eXpress.exe') )
+    $publicEvidence = Resolve-MsiInstallEvidence $publicComponents $publicFiles @('eXpress.exe') '' {
+        param($id)
+        if ($id -eq $publicId) { "$publicRoot\helper.dll" }
+    }
+    Assert-Equal $publicEvidence.Path "$publicRoot\eXpress.exe" 'No InstallLocation needed with a registered component key file'
+    Assert-Equal $publicEvidence.KeyPath "$publicRoot\helper.dll" 'Reports the file that anchors the registered component'
+    Assert-Equal $publicEvidence.Component $publicId 'Reports owning MSI component GUID'
+    Assert-Equal $publicEvidence.Complete $true 'Complete file component inventory'
+    $missing = Resolve-MsiInstallEvidence $publicComponents $publicFiles @('eXpress.exe') '' { $null }
+    Assert-Equal $missing.Issue ExecutableMsiKeyPathMissingOrAmbiguous 'A plausible executable cannot replace MSI path proof'
+    $wrong = Resolve-MsiInstallEvidence $publicComponents $publicFiles @('eXpress.exe') '' { "$publicRoot\unrelated.exe" }
+    Assert-Equal $wrong.Issue ExecutableMsiKeyPathMissingOrAmbiguous 'Unexpected registered key filename rejected'
+    $corporateEvidence = Resolve-MsiInstallEvidence (,@('Corp', $corporateId, 'CorpFile')) (,@('CorpFile', 'Corp', 'eXpress_Corporate.exe')) @('eXpress_Corporate.exe') '' {
+        "$corporateRoot\eXpress_Corporate.exe"
+    }
+    Assert-Equal $corporateEvidence.Path "$corporateRoot\eXpress_Corporate.exe" 'Corporate executable resolved from its own component'
+
+    $candidate = New-ItemFixture Public '3.67.45.56050'
+    $protected = New-ItemFixture Corporate '3.78.62.63106'
+    $candidate.Root = $publicRoot
+    $protected.Root = $corporateRoot
+    $protected.Id = 'Machine|Corporate'
+    $protected.Name = 'eXpress_Corporate'
+    $candidate | Add-Member -NotePropertyMembers @{
+        ResourceEvidence = 'MsiFileComponents'; ComponentIds = $publicEvidence.Components
+        ResourcePaths = $publicEvidence.Paths; CoexistenceReviewed = $true
+    }
+    $protected | Add-Member -NotePropertyMembers @{
+        ResourceEvidence = 'MsiFileComponents'; ComponentIds = $corporateEvidence.Components
+        ResourcePaths = $corporateEvidence.Paths
+    }
+    $result = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $false {} $idle $noLaunch $verifyAbsent
+    Assert-Equal $result.Plan Remove 'Reviewed ordinary MSI eligible beside a disjoint Corporate installation'
+    Assert-Equal $result.ResourceCheck NoObservedOverlap 'Audit reports checked distinct MSI resources'
+    Assert-Equal (Get-ExpressPlan $protected $minimum Machine '').Plan Keep 'Corporate four-field build is preserved'
+    $originalPaths = $candidate.ResourcePaths
+    $candidate.ResourcePaths = @($originalPaths) + @("$corporateRoot\plugin.dll")
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'File below Corporate root blocks ordinary removal'
+    $candidate.ResourcePaths = $originalPaths
+    $protected.ComponentIds = @($publicId)
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Shared GUID blocks removal despite distinct folders'
+    $protected.ComponentIds = $corporateEvidence.Components
+    $protected.ResourceEvidence = 'Unavailable'
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Unregistered or unresolved Corporate blocks removal'
+    $protected.ResourceEvidence = 'MsiFileComponents'
+    $candidate.CoexistenceReviewed = $false
+    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Non-file resources require explicit package review'
+}
+$inventoryTokens = $null
+$inventoryErrors = $null
+$inventoryAst = [Management.Automation.Language.Parser]::ParseFile(
+    (Join-Path $PSScriptRoot 'Inventory.ps1'), [ref]$inventoryTokens, [ref]$inventoryErrors)
+$homeAssignments = $inventoryAst.FindAll({
+    param($node)
+    $node -is [Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left -is [Management.Automation.Language.VariableExpressionAst] -and
+        $node.Left.VariablePath.UserPath -eq 'HOME'
+}, $true)
+Assert-Equal $homeAssignments.Count 0 'Inventory does not assign to the read-only HOME variable'
+
 foreach ($file in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1') {
     $tokens = $null
     $errors = $null

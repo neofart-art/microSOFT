@@ -51,7 +51,11 @@ function New-RunRow($Kind, $Item, $Result) {
         UninstallerSha256 = $Item.UninstallerHash; UninstallerPath = $Item.Uninstaller
         FileProduct = $Item.FileProduct; FileCompany = $Item.FileCompany; FileVersion = $Item.FileVersion
         FileProductVersion = $Item.FileProductVersion; MsiName = $Item.MsiName
-        MsiVersion = $Item.MsiVersion; MsiPublisher = $Item.MsiPublisher
+        MsiVersion = $Item.MsiVersion; MsiPublisher = $Item.MsiPublisher; RegistryVersion = $Item.RegistryVersion
+        MsiExecutablePath = $Item.MsiPath; MsiExecutableComponent = $Item.MsiComponent; MsiComponentKeyPath = $Item.MsiKeyPath
+        MsiTransformsPresent = $Item.MsiTransformsPresent; ResourceEvidence = $Item.ResourceEvidence
+        ResourceCheck = $Result.ResourceCheck; MsiCoexistenceReviewed = $Item.CoexistenceReviewed
+        MsiComponentIds = $Item.ComponentIds -join '|'; MsiResourcePaths = $Item.ResourcePaths -join '|'
     }
 }
 
@@ -143,7 +147,7 @@ try {
     }
 
     $running = {
-        @(Get-Process -ErrorAction Stop | Where-Object ProcessName -in 'eXpress','Uninstall eXpress').Count -gt 0
+        @(Get-Process -ErrorAction Stop | Where-Object ProcessName -in 'eXpress','eXpress_Corporate','Uninstall eXpress').Count -gt 0
     }
     $launch = {
         param($item)

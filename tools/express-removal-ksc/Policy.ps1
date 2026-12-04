@@ -31,6 +31,23 @@ function Test-ExpressOverlap($Item, $Items) {
         # The vendor EXE uninstaller also removes the owner's AppData cache.
         if ($Item.Type -eq 'EXE' -and $other.PSObject.Properties['Issue'] -and
             $other.Owner -in $Item.Owner, 'Machine') { return $true }
+        $corporatePeer = $other.Edition -eq 'Corporate' -or
+            (Test-CorporateLabel $other.Name) -or (Test-CorporateLabel $other.FileProduct) -or
+            $other.Exe -like '*\eXpress_Corporate.exe'
+        if ($Item.Type -eq 'MSI' -and $corporatePeer) {
+            if (!$Item.CoexistenceReviewed -or $Item.ResourceEvidence -ne 'MsiFileComponents' -or
+                $other.ResourceEvidence -ne 'MsiFileComponents' -or !$other.Root) { return $true }
+            foreach ($id in $Item.ComponentIds) {
+                if ($id -in $other.ComponentIds) { return $true }
+            }
+            foreach ($path in $Item.ResourcePaths) {
+                if (!(Test-BelowPath $path $Item.Root) -or (Test-BelowPath $path $other.Root) -or
+                    $path -in $other.ResourcePaths) { return $true }
+            }
+            foreach ($path in $other.ResourcePaths) {
+                if (Test-BelowPath $path $Item.Root) { return $true }
+            }
+        }
         if (!$other.Root) {
             if ($other.Owner -eq $Item.Owner -and $other.Issue) { return $true }
             continue
@@ -47,11 +64,14 @@ function Invoke-ExpressDecision {
     param($Item, $Snapshot, [version]$Minimum, $Context, $Sid, [bool]$Execute,
           [scriptblock]$Refresh, [scriptblock]$Running, [scriptblock]$Launch, [scriptblock]$Verify)
     $plan = Get-ExpressPlan $Item $Minimum $Context $Sid
+    $resourceCheck = 'NotApplicable'
+    if ($plan.Plan -eq 'Remove') { $resourceCheck = 'NoObservedOverlap' }
     if ($plan.Plan -eq 'Remove' -and (Test-ExpressOverlap $Item $Snapshot)) {
+        $resourceCheck = 'SharedOrUnresolved'
         $plan = @{ Plan = 'Skip'; Reason = 'SharedOrUnresolvedLocation' }
     }
     $result = [ordered]@{
-        Plan = $plan.Plan; Reason = $plan.Reason; Action = 'None'
+        Plan = $plan.Plan; Reason = $plan.Reason; Action = 'None'; ResourceCheck = $resourceCheck
         ExitCode = ''; Verification = 'NotRun'; Reboot = 'No'; Error = ''
     }
     if (!$Execute -or $plan.Plan -ne 'Remove') { return $result }
@@ -66,8 +86,14 @@ function Invoke-ExpressDecision {
         }
         $current = $matches[0]
         $currentPlan = Get-ExpressPlan $current $Minimum $Context $Sid
-        if ($currentPlan.Plan -ne 'Remove' -or $current.Fingerprint -ne $Item.Fingerprint -or
+        if ($currentPlan.Plan -eq 'Remove' -and
             (Test-ExpressOverlap $current (@($fresh.Items) + @($fresh.OtherLocations | Where-Object { $_ })))) {
+            $result.Action = 'Skipped'
+            $result.Reason = 'SharedOrUnresolvedLocation'
+            $result.ResourceCheck = 'SharedOrUnresolved'
+            return $result
+        }
+        if ($currentPlan.Plan -ne 'Remove' -or $current.Fingerprint -ne $Item.Fingerprint) {
             $result.Action = 'Skipped'
             $result.Reason = 'EvidenceChangedOrRemovalNoLongerAllowed'
             $result.Verification = $currentPlan.Reason
