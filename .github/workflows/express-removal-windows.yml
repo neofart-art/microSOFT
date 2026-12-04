@@ -44,9 +44,10 @@ jobs:
         run: |
           . .\Inventory.ps1
           . .\SharedComponentEvidence.ps1
-          $msi = Join-Path $env:RUNNER_TEMP 'CreateFolder test.msi'
+          $msi = [IO.Path]::Combine($env:RUNNER_TEMP, 'CreateFolder test.msi')
           $installer = New-Object -ComObject WindowsInstaller.Installer
-          $db = Invoke-MsiMember $installer 'OpenDatabase' 'InvokeMethod' @($msi, 3)
+          $db = $installer.OpenDatabase($msi, 3)
+          Write-Host 'Temporary database opened'
           try {
             $statements = @(
               'CREATE TABLE `CreateFolder` (`Directory_` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL PRIMARY KEY `Directory_`, `Component_`)'
@@ -54,10 +55,12 @@ jobs:
               'INSERT INTO `CreateFolder` (`Directory_`, `Component_`) VALUES (''UnexpectedFolder'', ''OtherComponent'')'
             )
             foreach ($statement in $statements) {
-              $view = Invoke-MsiMember $db 'OpenView' 'InvokeMethod' @($statement)
-              try { $null = Invoke-MsiMember $view 'Execute' 'InvokeMethod' @() }
+              $view = $db.OpenView($statement)
+              try { $view.Execute() }
               finally { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view) }
             }
+            $db.Commit()
+            Write-Host 'Fixture rows written'
             $rows = Read-CreateFolderComponentRows $db @('CreateFolder') 'AppIni'
             if ($rows.Status -ne 'Read' -or $rows.Rows.Count -ne 1 -or $rows.Rows[0].Directory -ne 'APPLICATIONFOLDER') {
               throw "Unexpected CreateFolder query result: $($rows.Status)"

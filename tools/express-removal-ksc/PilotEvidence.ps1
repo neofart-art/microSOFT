@@ -84,22 +84,26 @@ function Read-PilotBaseline([string]$Path) {
 }
 
 function Get-PilotVerification($Snapshot, $Baseline) {
-    try { $corporate = Get-PilotInstallation $Snapshot $Baseline.ProductCode 'Corporate' }
-    catch {
-        return [pscustomobject]@{
-            RegistrationMatches = $false; ExecutableMatches = $null
-            ConfigurationMatches = $null; BackupMatches = $null
-        }
-    }
-    $config = Join-Path $corporate.Root 'AppConfig.ini'
+    $registered = $false
+    try {
+        $corporate = Get-PilotInstallation $Snapshot $Baseline.ProductCode 'Corporate'
+        $registered = $Baseline.Registration -eq $corporate.Id -and $Baseline.CacheSha256 -eq $corporate.CacheHash
+    } catch { $registered = $false }
+
+    # Verify both files even if Windows Installer no longer provides a valid registration.
+    $root = 'C:\Program Files\eXpress_Corporate'
+    $executable = [IO.Path]::Combine($root, 'eXpress_Corporate.exe')
+    $config = [IO.Path]::Combine($root, 'AppConfig.ini')
     $backup = Join-Path $Baseline.Directory 'Corporate-AppConfig.ini'
+    try { $exeMatches = $Baseline.ExeSha256 -eq (Get-PilotFileHash $executable) }
+    catch { $exeMatches = $false }
     try { $configMatches = $Baseline.ConfigSha256 -eq (Get-PilotFileHash $config) }
     catch { $configMatches = $false }
     try { $backupMatches = $Baseline.ConfigSha256 -eq (Get-PilotFileHash $backup) }
     catch { $backupMatches = $false }
     [pscustomobject]@{
-        RegistrationMatches = $Baseline.Registration -eq $corporate.Id -and $Baseline.CacheSha256 -eq $corporate.CacheHash
-        ExecutableMatches = $Baseline.ExeSha256 -eq $corporate.AppHash
+        RegistrationMatches = $registered
+        ExecutableMatches = $exeMatches
         ConfigurationMatches = $configMatches
         BackupMatches = $backupMatches
         PublicStillRegistered = @($Snapshot.Items | Where-Object { $_.Edition -eq 'Public' -and $_.Type -eq 'MSI' }).Count -gt 0
