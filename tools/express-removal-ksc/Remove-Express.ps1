@@ -1,0 +1,241 @@
+#requires -Version 5.1
+[CmdletBinding()]
+param(
+    [ValidateSet('Machine','User')] [string]$Context = 'Machine',
+    [string]$MinCorporateVersion = '3.76.0',
+    [string]$LogDirectory,
+    [ValidateRange(1,3600)] [int]$TimeoutSeconds = 300,
+    [switch]$Execute,
+    [switch]$Diagnostic
+)
+
+$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'Policy.ps1')
+. (Join-Path $PSScriptRoot 'Inventory.ps1')
+
+function Set-OperationMarker($Stream, [int]$State) {
+    $Stream.Position = 0
+    $Stream.WriteByte([byte]$State)
+    $Stream.SetLength(1)
+    $Stream.Flush($true)
+}
+
+function Write-RunRow($Row) {
+    $csvValues = [ordered]@{}
+    foreach ($property in $Row.PSObject.Properties) {
+        $value = $property.Value
+        if ($value -is [string] -and $value -match '\A(?:\s*[=+@-]|[\t\r\n])') {
+            $value = "'" + $value
+        }
+        $csvValues[$property.Name] = $value
+    }
+    [pscustomobject]$csvValues | Export-Csv -LiteralPath $csv -Encoding UTF8 -NoTypeInformation -Append
+    $text = '[{0}] {1} {2} {3} [{4}] {5} / {6} / {7} (code={8}, verify={9}, reboot={10}, error={11}, edition={12}, version={13}, path={14})' -f
+        $Row.Time, $Row.Computer, $Row.Kind, $Row.Name, $Row.Owner, $Row.Plan, $Row.Action,
+        $Row.Reason, $Row.UninstallerCode, $Row.Verification, $Row.Reboot, $Row.Error, $Row.Edition, $Row.Version, $Row.Path
+    Add-Content -LiteralPath $log -Value $text -Encoding UTF8
+}
+
+function New-RunRow($Kind, $Item, $Result) {
+    [pscustomobject][ordered]@{
+        Time = [DateTimeOffset]::Now.ToString('o'); Computer = $env:COMPUTERNAME
+        Account = $identity.Name; Context = $Context; RunMode = $mode; Kind = $Kind
+        Owner = $Item.Owner; ProfilePath = $Item.ProfilePath; RegistryView = $Item.View
+        Registration = $Item.Id; Name = $Item.Name; Publisher = $Item.Publisher
+        Edition = $Item.Edition; Version = $Item.Version; Type = $Item.Type; Path = $Item.Root
+        MinCorporateVersion = $MinCorporateVersion
+        Plan = $Result.Plan; Action = $Result.Action; Reason = $Result.Reason
+        UninstallerCode = $Result.ExitCode; Verification = $Result.Verification
+        Reboot = $Result.Reboot; Error = $Result.Error
+        ProductCode = $Item.Code; AppSha256 = $Item.AppHash; CacheSha256 = $Item.CacheHash
+        UninstallerSha256 = $Item.UninstallerHash; UninstallerPath = $Item.Uninstaller
+        FileProduct = $Item.FileProduct; FileCompany = $Item.FileCompany; FileVersion = $Item.FileVersion
+        FileProductVersion = $Item.FileProductVersion; MsiName = $Item.MsiName
+        MsiVersion = $Item.MsiVersion; MsiPublisher = $Item.MsiPublisher
+    }
+}
+
+$operationLock = $null
+$installer = $null
+$identity = $null
+$exitCode = 4
+try {
+    if ($env:OS -ne 'Windows_NT' -or
+        ([Environment]::Is64BitOperatingSystem -and ![Environment]::Is64BitProcess)) {
+        throw 'Use native-bitness Windows PowerShell.'
+    }
+    $minimum = Convert-ExpressVersion $MinCorporateVersion
+    if (!$minimum -or ($Execute -and $Diagnostic)) { throw 'Invalid version or incompatible modes.' }
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $sid = $identity.User.Value
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($Context -eq 'Machine' -and !$identity.IsSystem -and !$admin) { throw 'Machine mode requires SYSTEM or elevation.' }
+    if ($Context -eq 'User' -and ($identity.IsSystem -or $admin -or
+        [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0 -or $sid -match '\AS-1-5-(?:18|19|20)\z')) {
+        throw 'User mode requires the unelevated interactive profile owner.'
+    }
+
+    $common = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExpressRemoval'
+    if (!$LogDirectory) {
+        $base = if ($Context -eq 'Machine') { Join-Path $env:SystemRoot 'Logs\ExpressRemoval' } else {
+            Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'ExpressRemoval'
+        }
+        $LogDirectory = Join-Path $base 'Logs'
+    }
+    $LogDirectory = Get-SafeLocalPath $LogDirectory
+    if (!$LogDirectory) { throw 'Log directory must be an absolute local path.' }
+    $parent = $LogDirectory
+    while (!(Test-Path -LiteralPath $parent)) { $parent = Split-Path -Parent $parent }
+    if (!(Test-PlainPath $parent $true)) { throw 'Reparse points in log paths are unsupported.' }
+    $null = [IO.Directory]::CreateDirectory($LogDirectory)
+    if (!(Test-PlainPath $LogDirectory $true)) { throw 'Invalid log directory.' }
+    $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ') + '-' + [guid]::NewGuid().ToString('N')
+    $csv = Join-Path $LogDirectory ($stamp + '.csv')
+    $log = Join-Path $LogDirectory ($stamp + '.log')
+    $mode = if ($Execute) { 'Execute' } elseif ($Diagnostic) { 'Diagnostic' } else { 'Audit' }
+    Set-Content -LiteralPath $log -Encoding UTF8 -Value "$mode $($env:COMPUTERNAME) $($identity.Name) $Context minimum=$MinCorporateVersion"
+    Write-Host "CSV: $csv"
+    Write-Host "Log: $log"
+
+    $profileDocument = (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'Profiles.json') -Raw -Encoding UTF8 |
+        ConvertFrom-Json)
+    if ($null -eq $profileDocument.Profiles -or $profileDocument.Profiles -isnot [array]) { throw 'Invalid evidence profile document.' }
+    $profiles = $profileDocument.Profiles
+    foreach ($profile in $profiles) {
+        if (!$profile.DisplayName -or !$profile.Publisher -or !$profile.FileProduct -or !$profile.FileCompany -or
+            $profile.Type -notin 'MSI','EXE' -or $profile.Edition -notin 'Public','Corporate' -or
+            !(Convert-ExpressVersion $profile.Version) -or $profile.AppSha256 -notmatch '\A[0-9a-f]{64}\z' -or
+            ($profile.Type -eq 'MSI' -and ($profile.ProductCode -notmatch '\A\{[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\}\z' -or
+                $profile.CacheSha256 -notmatch '\A[0-9a-f]{64}\z')) -or
+            ($profile.Type -eq 'EXE' -and $profile.UninstallerSha256 -notmatch '\A[0-9a-f]{64}\z')) {
+            throw 'Invalid entry in Profiles.json.'
+        }
+    }
+    try { $installer = New-Object -ComObject WindowsInstaller.Installer } catch {
+        Write-RunRow (New-RunRow 'Run' @{} @{ Plan = 'Skip'; Reason = 'WindowsInstallerApiUnavailable' })
+    }
+    $refresh = { Get-ExpressInventory $profiles $installer $sid $Context ([bool]$Diagnostic) }
+    $snapshot = & $refresh
+    $rows = [Collections.Generic.List[object]]::new()
+    foreach ($coverage in $snapshot.Coverage) {
+        Write-RunRow (New-RunRow 'Coverage' $coverage @{ Action = $coverage.Status; Reason = $coverage.Issue })
+    }
+
+    $canExecute = [bool]$Execute -and !$snapshot.Blocked
+    if ($canExecute -and @($snapshot.Items | Where-Object {
+        (Get-ExpressPlan $_ $minimum $Context $sid).Plan -eq 'Remove'
+    }).Count) {
+        $lockPath = Join-Path $common 'operation.lock'
+        try {
+            if (!(Test-PlainPath $lockPath $false)) { throw 'Invalid lock file.' }
+            $lockOwner = (Get-Acl -LiteralPath (Split-Path -Parent $lockPath)).GetOwner([Security.Principal.SecurityIdentifier]).Value
+            if ($lockOwner -notin 'S-1-5-32-544','S-1-5-18') { throw 'Untrusted operation lock owner.' }
+            $operationLock = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
+            if ($operationLock.Length -ne 1 -or $operationLock.ReadByte() -ne 0) { throw 'Unresolved previous operation.' }
+        } catch {
+            $canExecute = $false
+            $rows.Add((New-RunRow 'Run' @{} @{
+                Plan = 'Skip'; Action = 'Skipped'; Reason = 'LockMissingInUseOrPreviousOperationUnresolved'
+                Error = $_.Exception.GetType().Name
+            }))
+        }
+    }
+
+    $running = {
+        @(Get-Process -ErrorAction Stop | Where-Object ProcessName -in 'eXpress','Uninstall eXpress').Count -gt 0
+    }
+    $launch = {
+        param($item)
+        if (!$operationLock) { throw 'Exclusive operation lock unavailable.' }
+        $path = $item.Uninstaller
+        $arguments = '/S'
+        if ($item.Type -eq 'MSI') {
+            $path = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
+            $arguments = '/x ' + $item.Code + ' /qn /norestart MSIRESTARTMANAGERCONTROL=Disable'
+        }
+        $start = [Diagnostics.ProcessStartInfo]::new($path, $arguments)
+        $start.UseShellExecute = $false
+        $start.WorkingDirectory = [IO.Path]::GetDirectoryName($path)
+        Set-OperationMarker $operationLock 1
+        $process = [Diagnostics.Process]::Start($start)
+        try {
+            if (!$process.WaitForExit($TimeoutSeconds * 1000)) { return @{ Timeout = $true } }
+            return @{ Timeout = $false; Code = $process.ExitCode }
+        } finally { $process.Dispose() }
+    }
+    $verify = {
+        param($item)
+        # Some EXE uninstallers delegate to a child and return before the files disappear.
+        $deadline = [DateTime]::UtcNow.AddSeconds([Math]::Min(15, $TimeoutSeconds))
+        do {
+            $view = [Microsoft.Win32.RegistryView]$item.View
+            $base = if ($item.Owner -eq 'Machine') { 'LocalMachine' } else { 'Users' }
+            $prefix = if ($item.Owner -eq 'Machine') { '' } else { $item.Owner + '\' }
+            $keyName = ($item.Id -split '\|', 3)[2]
+            $hive = [Microsoft.Win32.RegistryKey]::OpenBaseKey($base, $view)
+            try {
+                if ($base -eq 'Users') {
+                    $ownerHive = $hive.OpenSubKey($item.Owner)
+                    if (!$ownerHive) { return 'OwnerHiveUnavailable' }
+                    $ownerHive.Dispose()
+                }
+                $key = $hive.OpenSubKey($prefix + 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + $keyName)
+                $registered = $null -ne $key
+                if ($key) { $key.Dispose() }
+            } finally { $hive.Dispose() }
+            if ($item.Type -eq 'MSI') {
+                $registered = $registered -or ((Get-MsiProperty $installer 'ProductState' $item.Code) -notin -1,2)
+            }
+            $filePresent = $false
+            foreach ($file in @($item.Exe, $item.Uninstaller) | Where-Object { $_ }) {
+                try { $null = Get-Item -LiteralPath $file -Force -ErrorAction Stop; $filePresent = $true }
+                catch [System.Management.Automation.ItemNotFoundException] {}
+            }
+            if (!$registered -and !$filePresent) { return 'Absent' }
+            if ([DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 500 }
+        } while ([DateTime]::UtcNow -lt $deadline)
+        return 'RegistrationOrExecutableStillPresent'
+    }
+
+    if (!$snapshot.Items.Count) {
+        Write-RunRow (New-RunRow 'Run' @{} @{ Action = 'None'; Reason = 'NoCandidatesInScannedRegistry' })
+    }
+    foreach ($item in $snapshot.Items) {
+        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify
+        if (!$canExecute -and $Execute -and $result.Plan -eq 'Remove') {
+            $result.Action = 'Skipped'
+            $result.Reason = 'ExecutionBlocked'
+        }
+        $row = New-RunRow 'Installation' $item $result
+        Write-RunRow $row
+        $rows.Add($row)
+        Write-Host ("{0} {1} {2} {3} {4}" -f $item.Name, $item.Version, $row.Plan, $row.Action, $row.Reason)
+        if ($operationLock -and $row.Action -in 'Removed','Busy') { Set-OperationMarker $operationLock 0 }
+        if ($row.Action -in 'Error','Indeterminate','Reboot','Busy') { $canExecute = $false }
+    }
+    foreach ($row in $rows | Where-Object Kind -eq 'Run') { Write-RunRow $row }
+    $summary = 'Found={0} Keep={1} PlannedRemove={2} Removed={3} Skipped={4} Errors={5} Busy={6} Reboot={7}' -f
+        $snapshot.Items.Count, @($rows | Where-Object Plan -eq 'Keep').Count,
+        @($rows | Where-Object Plan -eq 'Remove').Count, @($rows | Where-Object Action -eq 'Removed').Count,
+        @($rows | Where-Object { $_.Plan -eq 'Skip' -or $_.Action -eq 'Skipped' }).Count,
+        @($rows | Where-Object Action -in 'Error','Indeterminate').Count,
+        @($rows | Where-Object Action -eq 'Busy').Count, @($rows | Where-Object Action -eq 'Reboot').Count
+    Write-Host $summary
+    Add-Content -LiteralPath $log -Value $summary -Encoding UTF8
+    $exitCode = Get-ExpressExitCode $rows
+    if ($exitCode -eq 0 -and (!$installer -or @($snapshot.Coverage | Where-Object Status -ne 'Scanned').Count)) { $exitCode = 2 }
+} catch {
+    $message = "Fatal error: $($_.Exception.GetType().Name)"
+    Write-Host $message
+    if ($log -and (Test-Path -LiteralPath $log)) {
+        try {
+            Write-RunRow (New-RunRow 'Run' @{} @{ Action = 'Error'; Reason = 'FatalError'; Error = $_.Exception.GetType().Name })
+            } catch {}
+    }
+} finally {
+    if ($operationLock) { $operationLock.Dispose() }
+    if ($installer) { try { $null = [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) } catch {} }
+    if ($identity) { $identity.Dispose() }
+}
+exit $exitCode

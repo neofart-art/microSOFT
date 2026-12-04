@@ -1,0 +1,74 @@
+Проверки пакета eXpress Removal
+Дата 04.12.2026
+Среда Debian Linux, PowerShell 7.4.19
+Проверки используют заглушки. Реальные деинсталляторы не запускались.
+PowerShell 5.1 на Windows, реестр, ACL блокировки, Windows Installer, BAT и KSC не проверены в их штатной среде.
+
+PASS Public 1.0
+PASS Public 3.76.62
+PASS Public 3.78.62
+PASS Public 4.0.10.471
+PASS Public 100.0.0.0
+PASS Corporate 3.76
+PASS Corporate 3.76.0
+PASS Corporate 3.76.0.1
+PASS Corporate 3.76.62
+PASS Corporate 3.78.62
+PASS Corporate 3.100.0
+PASS Corporate 4.0
+PASS Old Corporate 3.75.99
+PASS Old Corporate 3.9.9999
+PASS Old Corporate 3.75.9999.99
+PASS Rejected version []
+PASS Rejected version [3]
+PASS Rejected version [3.76.0-beta]
+PASS Rejected version [3.76..0]
+PASS Rejected version [3.76.0.0.0]
+PASS Rejected version [3.2147483648]
+PASS Unknown edition
+PASS Custom minimum
+PASS Excluded Outlook Express
+PASS Excluded SQL Server Express
+PASS Excluded Visual Studio Express
+PASS Excluded ExpressVPN
+PASS Excluded Express Corporate Tools
+PASS Exact Corporate candidate
+PASS Audit proposes removal
+PASS Audit has no operation
+PASS Audit does not launch
+PASS Revalidation blocks update to protected Corporate
+PASS Revalidation explains protected version
+PASS Running app skipped
+PASS SYSTEM cannot launch user EXE
+PASS Another user cannot launch user EXE
+PASS Potential shared AppData blocks EXE removal
+PASS Owner can audit eligible EXE
+PASS Shared root blocks removal
+PASS Repeat or vanished registration never launches
+PASS Guards prevent launches
+PASS Success requires verified absence
+PASS Verified operation launches exactly once
+PASS Zero exit code with remaining files
+PASS Installer exit 3010
+PASS Reboot field 3010
+PASS Installer exit retained 3010
+PASS Installer exit 1641
+PASS Reboot field 1641
+PASS Installer exit retained 1641
+PASS Installer exit 1618
+PASS Reboot field 1618
+PASS Installer exit retained 1618
+PASS Installer exit 1603
+PASS Reboot field 1603
+PASS Installer exit retained 1603
+PASS Timeout makes outcome indeterminate
+PASS Timeout exit code
+PASS Launch exception recorded
+PASS Partial exit code
+PASS Successful exit code
+PASS Parse Initialize-ExpressLock.ps1
+PASS Parse Inventory.ps1
+PASS Parse Policy.ps1
+PASS Parse Remove-Express.ps1
+PASS Parse Test-Express.ps1
+TOTAL 67 passed.
