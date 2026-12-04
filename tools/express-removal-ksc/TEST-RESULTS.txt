@@ -89,10 +89,11 @@ PASS Shared GUID blocks removal despite distinct folders
 PASS Unregistered or unresolved Corporate blocks removal
 PASS Non-file resources require explicit package review
 PASS Inventory does not assign to the read-only HOME variable
+PASS Parse Get-ExpressSharedComponent.ps1
 PASS Parse Initialize-ExpressLock.ps1
 PASS Parse Inventory.ps1
 PASS Parse MsiEvidence.ps1
 PASS Parse Policy.ps1
 PASS Parse Remove-Express.ps1
 PASS Parse Test-Express.ps1
-TOTAL 91 passed.
+TOTAL 92 passed.

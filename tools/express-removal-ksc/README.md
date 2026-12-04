@@ -59,6 +59,20 @@ powershell.exe -NoProfile -File .\Remove-Express.ps1 -Context Machine -MinCorpor
 
 Если точная запись Corporate не дала пути EXE, аудит отдельно ищет `eXpress_Corporate\eXpress_Corporate.exe` под Program Files и Program Files (x86). Такая находка видна как `FileOnly` с данными версии и причиной `CorporateFileWithoutVerifiedRegistration`. Она сохраняется и блокирует удаление соседнего MSI, пока нет сведений о её ресурсах. Для подтверждённого профилем Corporate `3.78.62.63106` ожидается `Keep`. Для обычного eXpress `3.67.45.56050` ожидается `Remove` после заполнения профиля реальными хешами и успешной проверки совместного размещения. Пока этих доказательств нет, ожидается `Skip`.
 
+### Диагностика общего компонента AppConfig.ini
+
+На тестовом ПК запустите в повышенном нативном Windows PowerShell 5.1. Укажите ProductCode из строки Corporate с `Type=MSI`. Скрипт использует соседние `Inventory.ps1` и `MsiEvidence.ps1`.
+
+```powershell
+.\Get-ExpressSharedComponent.ps1 -CorporateProductCode '{КОД-CORPORATE-ИЗ-CSV}'
+```
+
+Команда выводит JSON для обоих машинных MSI. `RegisteredComponentPath` запрашивается отдельно для каждой пары ProductCode и ComponentId. `RemoveIniFile.Status` различает `TableAbsent` (в базовом MSI нет таблицы), `ReadError` (таблица есть, запрос не удался) и `Read` (запрос выполнен, массив строк может быть пустым). При ошибке чтения самого каталога таблиц смотрите `Errors`. В отчёт входят имена ключей INI без их значений.
+
+`ApplicationFolder=...` и статус `Corroborated` означают, что зарегистрированный каталог общего компонента с пустым KeyPath совпал с путём независимо проверенного EXE-компонента этого продукта, также объявленного в `APPLICATIONFOLDER`. При расхождении, неполных сведениях или трансформациях показываются имеющиеся пути и статус, а итоговый путь остаётся пустым. Это проверка текущей регистрации, а не сеанса выполнения деинсталлятора.
+
+`AddLineTo_AppConfig.ini` с действием 0 создаёт или обновляет перечисленные параметры AppConfig.ini. `RemoveIniValues` может убрать параметры, записанные через `IniFile`, если компонент запланирован к удалению. Для этого наличие `RemoveIniFile` не требуется. Windows Installer считает одинаковые ComponentId одним компонентом. Если два MSI повторно используют этот GUID в разных физических папках, разные пути не подтверждают независимое обслуживание этих ресурсов. Пакет сохраняет блокировку общего GUID. Для решения о миграции запросите у поставщика поддерживаемый порядок удаления или исправленный MSI. [IniFile](https://learn.microsoft.com/en-us/windows/win32/msi/inifile-table) · [RemoveIniValues](https://learn.microsoft.com/en-us/windows/win32/msi/removeinivalues-action) · [Компоненты Windows Installer](https://learn.microsoft.com/en-us/windows/win32/msi/windows-installer-components)
+
 ### Проверка отсутствия общих ресурсов
 
 Для удаления MSI рядом с Corporate аудит и повторная проверка перед запуском сравнивают ProductCode, пересечение каталогов, идентификаторы компонентов и пути файлов обоих MSI. Файлы удаляемого пакета должны располагаться в его собственном корне. Файлы Corporate в этом корне или файлы удаляемого MSI в корне Corporate блокируют запуск. В CSV проверьте `MsiComponentIds`, `MsiResourcePaths`, `ResourceEvidence` и `ResourceCheck`. Значение `SharedOrUnresolved` означает пропуск. `NoObservedOverlap` означает, что сравнение доступных сведений не обнаружило пересечений. Неполные сведения о файловых компонентах, MSI-трансформации и найденный без доказанной регистрации Corporate блокируют совместное удаление.
