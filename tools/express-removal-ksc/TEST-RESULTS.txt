@@ -1,0 +1,140 @@
+Проверки пакета eXpress Removal
+Дата 07.12.2026
+Локальный прогон с заглушками: Debian Linux, PowerShell 7.4.19.
+Windows PowerShell 5.1, аудит Windows, нативные тесты и коды BAT проверяются в workflow eXpress removal Windows PowerShell.
+Предыдущий ручной тест Public 3.67.45.56050 и аудит KSC под SYSTEM подтверждены пользователем.
+Деинсталляция Public 3.42.49.44724 через обновлённый пакет KSC не проверена.
+
+PASS Public 1.0
+PASS Public 3.76.62
+PASS Public 3.78.62
+PASS Public 4.0.10.471
+PASS Public 100.0.0.0
+PASS Corporate 3.76
+PASS Corporate 3.76.0
+PASS Corporate 3.76.0.1
+PASS Corporate 3.76.62
+PASS Corporate 3.78.62
+PASS Corporate 3.100.0
+PASS Corporate 4.0
+PASS Old Corporate 3.75.99
+PASS Old Corporate 3.9.9999
+PASS Old Corporate 3.75.9999.99
+PASS Rejected version []
+PASS Rejected version [3]
+PASS Rejected version [3.76.0-beta]
+PASS Rejected version [3.76..0]
+PASS Rejected version [3.76.0.0.0]
+PASS Rejected version [3.2147483648]
+PASS Unknown edition
+PASS Custom minimum
+PASS Excluded Outlook Express
+PASS Excluded SQL Server Express
+PASS Excluded Visual Studio Express
+PASS Excluded ExpressVPN
+PASS Excluded Express Corporate Tools
+PASS Exact Corporate candidate
+PASS Audit proposes removal
+PASS Audit has no operation
+PASS Audit does not launch
+PASS Revalidation blocks update to protected Corporate
+PASS Revalidation explains protected version
+PASS Running app skipped
+PASS Running app is reported as Busy
+PASS SYSTEM cannot launch user EXE
+PASS Another user cannot launch user EXE
+PASS Potential shared AppData blocks EXE removal
+PASS Owner can audit eligible EXE
+PASS Duplicate ProductCode blocks ambiguous removal
+PASS Repeat or vanished registration never launches
+PASS Guards prevent launches
+PASS Success requires verified absence
+PASS Verified operation launches exactly once
+PASS Zero exit code with remaining files
+PASS Installer exit 3010
+PASS Reboot field 3010
+PASS Installer exit retained 3010
+PASS Installer exit 1641
+PASS Reboot field 1641
+PASS Installer exit retained 1641
+PASS Installer exit 1618
+PASS Reboot field 1618
+PASS Installer exit retained 1618
+PASS Installer exit 1603
+PASS Reboot field 1603
+PASS Installer exit retained 1603
+PASS Timeout makes outcome indeterminate
+PASS Timeout exit code
+PASS Launch exception recorded
+PASS Partial exit code
+PASS Successful exit code
+PASS Underscored Corporate registration
+PASS Underscored Corporate with suffix
+PASS Unrelated Corporate-like name
+PASS Underscored Corporate product identity
+PASS MSI three-field version matches the binary build
+PASS Corporate three-field version matches the binary build
+PASS Conflicting explicit MSI build rejected
+PASS Conflicting MSI patch rejected
+PASS Identity without a package profile eXpress 3.12
+PASS Identity without a package profile eXpress 999.10.1.1
+PASS Identity without a package profile eXpress Corporate 3.75.99
+PASS Identity without a package profile eXpress_Corporate 3.76.0
+PASS File company mismatch blocks edition
+PASS Conflicting installed and binary editions skipped
+PASS Corroborated CreateFolder root is accepted
+PASS Unresolved CreateFolder property blocks pilot
+PASS Resolved folder outside its own root is refused
+PASS Unreadable CreateFolder blocks pilot
+PASS Unreviewed Registry resource blocks pilot
+PASS Duplicate or missing INI key blocks pilot
+PASS Independent MSI CreateFolder roots do not overlap
+PASS A common root is blocked
+PASS Nested roots are blocked on the path boundary
+PASS CreateFolder ancestor of Corporate is blocked
+PASS CreateFolder explicitly targeting Corporate is blocked
+PASS No InstallLocation needed with a registered component key file
+PASS Reports the file that anchors the registered component
+PASS Reports owning MSI component GUID
+PASS Complete file component inventory
+PASS A plausible executable cannot replace MSI path proof
+PASS Unexpected registered key filename rejected
+PASS Corporate executable resolved from its own component
+PASS Public 3.42.49.44724 is selected without a pilot despite shared MSI GUID
+PASS Shared MSI GUID is diagnostic only
+PASS Corporate four-field build is preserved
+PASS Confirmed Public ProductCode is sent to uninstaller despite shared MSI GUID
+PASS A genuinely ambiguous executable is not closed
+PASS A tray process is Busy without approval to force
+PASS Graceful only never attempts to force
+PASS Tray process exits after explicit force permission
+PASS Process report records the graceful attempt before force
+PASS Restarted process with a recycled PID blocks removal
+PASS A restarted process is never forced
+PASS Unconfirmed process blocks before any closure
+PASS Graceful closure error blocks removal even with force
+PASS Verified closure before uninstall for Public
+PASS Process report survives failed uninstall
+PASS Verified closure before uninstall for Corporate
+PASS Process report survives failed uninstall
+PASS Audit never runs closure callback
+PASS Protected Corporate does not run closure callback
+PASS New ambiguous registration blocks closure before uninstall
+PASS Malformed installed version is a reported error
+PASS Invalid installation does not appear successful
+PASS Final process recheck blocks launch
+PASS Failed force blocks uninstall
+PASS Inventory does not assign to the read-only HOME variable
+PASS Parse Get-ExpressSharedComponent.ps1
+PASS Parse Initialize-ExpressLock.ps1
+PASS Parse Inventory.ps1
+PASS Parse MsiEvidence.ps1
+PASS Parse OperationLock.ps1
+PASS Parse PilotEvidence.ps1
+PASS Parse Policy.ps1
+PASS Parse Prepare-ExpressPilot.ps1
+PASS Parse Remove-Express.ps1
+PASS Parse SharedComponentEvidence.ps1
+PASS Parse TargetProcesses.ps1
+PASS Parse Test-Express.ps1
+TOTAL 132 passed.
