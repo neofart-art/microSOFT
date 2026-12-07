@@ -4,7 +4,6 @@ param(
     [ValidateSet('Machine','User')] [string]$Context = 'Machine',
     [string]$MinCorporateVersion = '3.76.0',
     [string]$LogDirectory,
-    [string]$PilotDirectory,
     [ValidateRange(1,3600)] [int]$TimeoutSeconds = 300,
     [switch]$CloseTargetProcesses,
     [switch]$ForceCloseTargetProcesses,
@@ -16,8 +15,6 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'Policy.ps1')
 . (Join-Path $PSScriptRoot 'Inventory.ps1')
-
-. (Join-Path $PSScriptRoot 'PilotEvidence.ps1')
 
 . (Join-Path $PSScriptRoot 'TargetProcesses.ps1')
 . (Join-Path $PSScriptRoot 'OperationLock.ps1')
@@ -42,6 +39,7 @@ function Write-RunRow($Row) {
     $text = '[{0}] {1} {2} {3} [{4}] {5} / {6} / {7} (code={8}, verify={9}, reboot={10}, error={11}, edition={12}, version={13}, path={14})' -f
         $Row.Time, $Row.Computer, $Row.Kind, $Row.Name, $Row.Owner, $Row.Plan, $Row.Action,
         $Row.Reason, $Row.UninstallerCode, $Row.Verification, $Row.Reboot, $Row.Error, $Row.Edition, $Row.Version, $Row.Path
+    if ($Row.SharedMsiComponents) { $text += ' sharedMsiComponents=' + $Row.SharedMsiComponents }
     if ($Row.ProcessHandling) { $text += ' processes=' + $Row.ProcessHandling }
     Add-Content -LiteralPath $log -Value $text -Encoding UTF8
 }
@@ -64,7 +62,8 @@ function New-RunRow($Kind, $Item, $Result) {
         MsiVersion = $Item.MsiVersion; MsiPublisher = $Item.MsiPublisher; RegistryVersion = $Item.RegistryVersion
         MsiExecutablePath = $Item.MsiPath; MsiExecutableComponent = $Item.MsiComponent; MsiComponentKeyPath = $Item.MsiKeyPath
         MsiTransformsPresent = $Item.MsiTransformsPresent; ResourceEvidence = $Item.ResourceEvidence
-        ResourceCheck = $Result.ResourceCheck; PilotEvidence = $Item.PilotIssue
+        SharedMsiComponents = $Result.SharedMsiComponents
+        Scope = if ($Context -eq 'Machine' -and $Item.Owner -and $Item.Owner -ne 'Machine') { 'UserProfile' } else { $Context }
         MsiComponentIds = $Item.ComponentIds -join '|'; MsiResourcePaths = $Item.ResourcePaths -join '|'
         ProcessCloseAttempted = [bool]@($Result.ProcessEvents | Where-Object { $_.Method -in 'Graceful','Force' }).Count
         ProcessHandling = if ($Result.ProcessEvents -and $Result.ProcessEvents.Count) {
@@ -98,15 +97,6 @@ try {
         throw 'User mode requires the unelevated interactive profile owner.'
     }
 
-    $baseline = $null
-    if ($PilotDirectory) {
-        if ($Context -ne 'Machine' -or $Diagnostic -or $LogDirectory) {
-            throw 'Pilot mode requires Machine context and its protected default log directory.'
-        }
-        $baseline = Read-PilotBaseline $PilotDirectory
-        $LogDirectory = Join-Path $baseline.Directory 'Logs'
-        # Keep MSI logs in the ACL-protected pilot root, independent of the Logs folder.
-    }
     $common = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'ExpressRemoval'
     if (!$LogDirectory) {
         $base = if ($Context -eq 'Machine') { Join-Path $env:SystemRoot 'Logs\ExpressRemoval' } else {
@@ -129,22 +119,23 @@ try {
     Write-Host "CSV: $csv"
     Write-Host "Log: $log"
 
-    try { $installer = New-Object -ComObject WindowsInstaller.Installer } catch {
-        Write-RunRow (New-RunRow 'Run' @{} @{ Plan = 'Skip'; Reason = 'WindowsInstallerApiUnavailable' })
-    }
-    $refresh = {
-        $inventory = Get-ExpressInventory $installer $sid $Context ([bool]$Diagnostic)
-        if ($baseline) { Set-PilotSnapshotEvidence $inventory $installer $baseline $minimum }
-        $inventory
-    }
-    $snapshot = & $refresh
     $rows = [Collections.Generic.List[object]]::new()
+    try { $installer = New-Object -ComObject WindowsInstaller.Installer } catch {
+        $rows.Add((New-RunRow 'Run' @{} @{ Plan = 'Skip'; Action = 'Error'; Reason = 'WindowsInstallerApiUnavailable' }))
+    }
+    $refresh = { Get-ExpressInventory $installer $sid $Context ([bool]$Diagnostic) }
+    $snapshot = & $refresh
     foreach ($coverage in $snapshot.Coverage) {
         Write-RunRow (New-RunRow 'Coverage' $coverage @{ Action = $coverage.Status; Reason = $coverage.Issue })
     }
 
-    $canExecute = [bool]$Execute -and !$snapshot.Blocked
-    if ($canExecute -and @($snapshot.Items | Where-Object {
+    $inScope = @($snapshot.Items | Where-Object { $Context -ne 'Machine' -or $_.Owner -eq 'Machine' })
+    $outsideScope = @($snapshot.Items | Where-Object { $Context -eq 'Machine' -and $_.Owner -ne 'Machine' })
+    foreach ($outside in $outsideScope) {
+        Write-RunRow (New-RunRow 'Installation' $outside @{ Plan = 'OutsideScope'; Reason = 'RequiresProfileOwner' })
+    }
+    $canExecute = [bool]$Execute -and !$snapshot.Blocked -and [bool]$installer
+    if ($canExecute -and @($inScope | Where-Object {
         (Get-ExpressPlan $_ $minimum $Context $sid).Plan -eq 'Remove'
     }).Count) {
         $lockPath = Join-Path $common 'operation.lock'
@@ -165,21 +156,8 @@ try {
         }
     }
 
-    $pilotProcessBlock = {
-        param($item, $fresh, $record)
-        if (!$item.PilotPeerId) { return }
-        $peer = @($fresh.Items | Where-Object Id -eq $item.PilotPeerId)
-        if ($peer.Count -ne 1) { return 'PilotCorporateProcessIdentityUnavailable' }
-        $entries = @(Get-ExpressProcessSet $peer[0] $Context $sid)
-        if ($entries.Count) {
-            $null = Get-ExpressProcessBlock $entries $record 'PilotCorporateProcessMustBeClosed'
-            return 'PilotCorporateProcessMustBeClosed'
-        }
-    }
     $running = {
         param($item, $fresh, $record, [bool]$AfterClose)
-        $pilotReason = & $pilotProcessBlock $item $fresh $record
-        if ($pilotReason) { return $pilotReason }
         $reason = if ($AfterClose) { 'ExpressProcessReappeared' } else { 'ExpressProcessRunning' }
         Get-ExpressProcessBlock @(Get-ExpressProcessSet $item $Context $sid) $record $reason
     }
@@ -188,8 +166,6 @@ try {
         $closeProcesses = {
             param($item, $fresh, $record)
             if (!$operationLock) { throw 'Exclusive operation lock unavailable.' }
-            $pilotReason = & $pilotProcessBlock $item $fresh $record
-            if ($pilotReason) { return $pilotReason }
             $scan = { Get-ExpressProcessSet $item $Context $sid }
             $act = {
                 param($entry, $method)
@@ -197,16 +173,6 @@ try {
             }
             Close-ExpressProcessSet @(& $scan) $scan $act $record ([bool]$ForceCloseTargetProcesses) $CloseTimeoutSeconds
         }
-    }
-    $verifyProtected = {
-        try {
-            $currentState = Get-ExpressInventory $installer $sid 'Machine' $false
-            $verified = Get-PilotVerification $currentState $baseline
-            $mismatches = @('RegistrationMatches','ExecutableMatches','ConfigurationMatches','BackupMatches' |
-                Where-Object { $null -ne $verified.$_ -and !$verified.$_ })
-            if (!$mismatches.Count) { return 'CorporateUnchanged' }
-            return ('CorporateMismatch:' + ($mismatches -join '|'))
-        } catch { return ('CorporateVerificationUnavailable:' + $_.Exception.GetType().Name) }
     }
     $launch = {
         param($item)
@@ -216,12 +182,9 @@ try {
         if ($item.Type -eq 'MSI') {
             $path = Join-Path ([Environment]::SystemDirectory) 'msiexec.exe'
             $arguments = '/x ' + $item.Code + ' /qn /norestart MSIRESTARTMANAGERCONTROL=Disable'
-            $privateLogRoot = if ($baseline) { $baseline.Directory } else {
-                $pathForRun = Join-Path $common ('MsiLogs-' + $stamp)
-                if (Test-Path -LiteralPath $pathForRun) { Assert-PrivatePilotDirectory $pathForRun }
-                else { New-ExpressPrivateDirectory $pathForRun }
-                $pathForRun
-            }
+            $privateLogRoot = Join-Path $common ('MsiLogs-' + $stamp)
+            if (Test-Path -LiteralPath $privateLogRoot) { Assert-ExpressPrivateDirectory $privateLogRoot }
+            else { New-ExpressPrivateDirectory $privateLogRoot }
             $msiLog = Join-Path $privateLogRoot ($stamp + '-' + $item.Code.Trim([char[]]'{}') + '-msi.log')
             $arguments += ' /L*v "' + $msiLog + '"'
             Add-Content -LiteralPath $log -Value ("Private MSI log: " + $msiLog) -Encoding UTF8
@@ -270,11 +233,11 @@ try {
         return 'RegistrationOrExecutableStillPresent'
     }
 
-    if (!$snapshot.Items.Count) {
+    if (!$inScope.Count) {
         Write-RunRow (New-RunRow 'Run' @{} @{ Action = 'None'; Reason = 'NoCandidatesInScannedRegistry' })
     }
-    foreach ($item in $snapshot.Items) {
-        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify $verifyProtected $closeProcesses
+    foreach ($item in $inScope) {
+        $result = Invoke-ExpressDecision $item ($snapshot.Items + $snapshot.OtherLocations) $minimum $Context $sid $canExecute $refresh $running $launch $verify $closeProcesses
         if (!$canExecute -and $Execute -and $result.Plan -eq 'Remove') {
             $result.Action = 'Skipped'
             $result.Reason = 'ExecutionBlocked'
@@ -283,18 +246,14 @@ try {
         Write-RunRow $row
         $rows.Add($row)
         Write-Host ("{0} {1} {2} {3} {4}" -f $item.Name, $item.Version, $row.Plan, $row.Action, $row.Reason)
-        if ($item.PilotIssue) { Write-Host $item.PilotIssue }
-        if ($row.Reason -eq 'CorporateVerificationFailed') {
-            Write-Host 'Stop the rollout. Preserve the private baseline, backup and MSI log. See README recovery guidance.'
-        }
         if ($operationLock -and $row.Action -in 'Removed','Busy') { Set-OperationMarker $operationLock 0 }
-        if ($row.Action -in 'Error','Indeterminate','Reboot' -or $row.Reason -eq 'WindowsInstallerBusy') {
+        if (($row.Plan -eq 'Remove' -and $row.Action -in 'Error','Indeterminate','Reboot') -or $row.Reason -eq 'WindowsInstallerBusy') {
             $canExecute = $false
         }
     }
     foreach ($row in $rows | Where-Object Kind -eq 'Run') { Write-RunRow $row }
     $summary = 'Found={0} Keep={1} PlannedRemove={2} Removed={3} Skipped={4} Errors={5} Busy={6} Reboot={7}' -f
-        $snapshot.Items.Count, @($rows | Where-Object Plan -eq 'Keep').Count,
+        $inScope.Count, @($rows | Where-Object Plan -eq 'Keep').Count,
         @($rows | Where-Object Plan -eq 'Remove').Count, @($rows | Where-Object Action -eq 'Removed').Count,
         @($rows | Where-Object { $_.Plan -eq 'Skip' -or $_.Action -eq 'Skipped' }).Count,
         @($rows | Where-Object Action -in 'Error','Indeterminate').Count,
@@ -303,10 +262,13 @@ try {
         Write-Host 'No eligible installations in the scanned scope.'
         Add-Content -LiteralPath $log -Value 'No eligible installations in the scanned scope.' -Encoding UTF8
     }
+    $unavailable = @($snapshot.Coverage | Where-Object { $_.Owner -ne 'Machine' -and $_.Status -ne 'Scanned' }).Count
+    $summary += " UserInstallationsOutsideScope=$($outsideScope.Count) UnavailableUserProfileViews=$unavailable"
     Write-Host $summary
     Add-Content -LiteralPath $log -Value $summary -Encoding UTF8
     $exitCode = Get-ExpressExitCode $rows
-    if ($exitCode -eq 0 -and (!$installer -or @($snapshot.Coverage | Where-Object Status -ne 'Scanned').Count)) { $exitCode = 2 }
+    if (!$installer) { $exitCode = 3 }
+    elseif ($exitCode -eq 0 -and $snapshot.Blocked) { $exitCode = 2 }
 } catch {
     $message = "Fatal error: $($_.Exception.GetType().Name)"
     Write-Host $message

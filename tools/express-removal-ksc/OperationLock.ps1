@@ -39,3 +39,29 @@ function Initialize-ExpressOperationLock([string]$Directory) {
     $fileAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($users, 'Read,Write,Synchronize', 'Allow'))
     Set-Acl -LiteralPath $lock -AclObject $fileAcl
 }
+
+function Assert-ExpressPrivateDirectory([string]$Path) {
+    if (!(Test-PlainPath $Path $true)) { throw 'Invalid pilot directory.' }
+    $acl = Get-Acl -LiteralPath $Path
+    $identityType = [Security.Principal.SecurityIdentifier]
+    $trusted = @('S-1-5-18','S-1-5-32-544')
+    $rules = @($acl.GetAccessRules($true, $true, $identityType))
+    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($identityType).Value -notin $trusted -or
+        @($rules | Where-Object { $_.IdentityReference.Value -notin $trusted }).Count) {
+        throw 'Pilot directory is not restricted to SYSTEM and Administrators.'
+    }
+}
+
+function New-ExpressPrivateDirectory([string]$Path) {
+    if (Test-Path -LiteralPath $Path) { throw 'Private directory already exists.' }
+    $acl = [Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
+        $account = [Security.Principal.SecurityIdentifier]::new($sid)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $account, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+    }
+    $null = [IO.Directory]::CreateDirectory($Path, $acl)
+    Assert-ExpressPrivateDirectory $Path
+}

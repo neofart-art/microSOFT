@@ -19,32 +19,6 @@ function Get-PilotInstallation($Snapshot, [string]$Code, [string]$Edition) {
     $item
 }
 
-function Assert-PrivatePilotDirectory([string]$Path) {
-    if (!(Test-PlainPath $Path $true)) { throw 'Invalid pilot directory.' }
-    $acl = Get-Acl -LiteralPath $Path
-    $identityType = [Security.Principal.SecurityIdentifier]
-    $trusted = @('S-1-5-18','S-1-5-32-544')
-    $rules = @($acl.GetAccessRules($true, $true, $identityType))
-    if (!$acl.AreAccessRulesProtected -or $acl.GetOwner($identityType).Value -notin $trusted -or
-        @($rules | Where-Object { $_.IdentityReference.Value -notin $trusted }).Count) {
-        throw 'Pilot directory is not restricted to SYSTEM and Administrators.'
-    }
-}
-
-function New-ExpressPrivateDirectory([string]$Path) {
-    if (Test-Path -LiteralPath $Path) { throw 'Private directory already exists.' }
-    $acl = [Security.AccessControl.DirectorySecurity]::new()
-    $acl.SetAccessRuleProtection($true, $false)
-    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-    foreach ($sid in 'S-1-5-18','S-1-5-32-544') {
-        $account = [Security.Principal.SecurityIdentifier]::new($sid)
-        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
-            $account, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
-    }
-    $null = [IO.Directory]::CreateDirectory($Path, $acl)
-    Assert-PrivatePilotDirectory $Path
-}
-
 function Get-PilotFileHash([string]$Path) {
     if (!(Test-PlainPath $Path $false)) { throw 'Invalid pilot evidence file path.' }
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
@@ -58,7 +32,7 @@ function Read-PilotBaseline([string]$Path) {
         (Split-Path -Leaf $directory) -notmatch '\AExpressPilot-[a-f0-9]{32}\z') {
         throw 'Pilot directory is valid only on its original test PC.'
     }
-    Assert-PrivatePilotDirectory $directory
+    Assert-ExpressPrivateDirectory $directory
     $baselinePath = Join-Path $directory 'Corporate-baseline.json'
     if (!(Test-PlainPath $baselinePath $false)) { throw 'Invalid baseline file.' }
     $baseline = Get-Content -LiteralPath $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -176,50 +150,4 @@ function Get-PilotFileId([string]$Path) {
         throw 'PilotIniFileIdentityUnavailable'
     }
     return $Matches[0].Trim() -replace '\A0x0*', ''
-}
-
-function Set-PilotSnapshotEvidence($Snapshot, $Installer, $Baseline, [version]$Minimum) {
-    # Pilot mode never selects any additional installation.
-    foreach ($item in $Snapshot.Items) {
-        if ((Get-ExpressPlan $item $Minimum 'Machine' '').Plan -eq 'Remove' -and $item.Edition -ne 'Public') {
-            $item.Issue = 'OutsideSinglePcPilotScope'
-        }
-    }
-    $candidates = @($Snapshot.Items | Where-Object Edition -eq 'Public')
-    try {
-        $public = Get-PilotInstallation $Snapshot $Baseline.PublicProductCode 'Public'
-        $corporate = Get-PilotInstallation $Snapshot $Baseline.ProductCode 'Corporate'
-        if ($candidates.Count -ne 1 -or (Get-ExpressPlan $corporate $Minimum 'Machine' '').Plan -ne 'Keep') {
-            throw 'Pilot requires one Public candidate and a kept Corporate MSI.'
-        }
-        if ($public.Code -ne $Baseline.PublicProductCode -or $public.AppHash -ne $Baseline.PublicExeSha256 -or
-            $public.CacheHash -ne $Baseline.PublicMsiSha256) { throw 'PilotPublicBaselineChangedOrLegacy' }
-        $verification = Get-PilotVerification $Snapshot $Baseline
-        $changed = @('RegistrationMatches','ExecutableMatches','ConfigurationMatches','BackupMatches' |
-            Where-Object { $verification.$_ -eq $false })
-        if ($changed.Count) { throw ('PilotCorporateBaselineChanged:' + ($changed -join '|')) }
-        $guid = '{4171FB60-FDC5-46CF-A4D8-4AE9CADB4BE9}'
-        $shared = @($public.ComponentIds | Where-Object { $_ -in $corporate.ComponentIds } | Sort-Object -Unique)
-        if ($shared.Count -ne 1 -or $shared[0] -ne $guid) { throw 'PilotSharedComponentSetChanged' }
-        $publicReport = Get-ComponentReport $Installer $public.Code $guid 'eXpress.exe'
-        $corporateReport = Get-ComponentReport $Installer $corporate.Code $guid 'eXpress_Corporate.exe'
-        $publicIssue = Get-PilotComponentIssue $publicReport $public.Root
-        if ($publicIssue) { throw "Public:$publicIssue" }
-        $corporateIssue = Get-PilotComponentIssue $corporateReport $corporate.Root
-        if ($corporateIssue) { throw "Corporate:$corporateIssue" }
-        $overlap = Get-PilotResourceOverlap $publicReport $corporateReport
-        if ($overlap) { throw $overlap }
-        try {
-            $publicIniId = Get-PilotFileId $publicReport.IniTargets[0]
-            $corporateIniId = Get-PilotFileId $corporateReport.IniTargets[0]
-        } catch { throw 'IniFile:AppConfig.ini:PhysicalIdentityUnconfirmed' }
-        if ($publicIniId -eq $corporateIniId) { throw 'IniFile:AppConfig.ini:SharedPhysicalIdentity' }
-        $public.PilotPeerId = $corporate.Id
-        $public.PilotIssue = 'VerifiedSinglePcIniTrial'
-    } catch {
-        foreach ($item in $candidates) {
-            $item.PilotIssue = $_.Exception.Message
-            if (!$item.Issue) { $item.Issue = 'PilotPreflightFailed' }
-        }
-    }
 }

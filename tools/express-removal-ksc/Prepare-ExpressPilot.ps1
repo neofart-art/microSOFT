@@ -15,6 +15,7 @@ if ($env:OS -ne 'Windows_NT' -or
 . (Join-Path $PSScriptRoot 'Inventory.ps1')
 
 . (Join-Path $PSScriptRoot 'PilotEvidence.ps1')
+. (Join-Path $PSScriptRoot 'OperationLock.ps1')
 
 $common = [Environment]::GetFolderPath('CommonApplicationData')
 if (!(Test-PlainPath $common $true)) { throw 'Invalid ProgramData path.' }

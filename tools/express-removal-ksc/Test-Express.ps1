@@ -68,11 +68,14 @@ $updated.Id = 'AnotherKey'
 $separateMachine = New-ItemFixture Corporate '3.78.62'
 $separateMachine.Root = 'C:\Program Files\eXpress'
 $r = Invoke-ExpressDecision $exe @($exe,$separateMachine) $minimum User $exe.Owner $true {} $idle $noLaunch $verifyAbsent
-Assert-Equal $r.Reason SharedOrUnresolvedLocation 'Potential shared AppData blocks EXE removal'
+Assert-Equal $r.Reason SharedUserCache 'Potential shared AppData blocks EXE removal'
 $r = Invoke-ExpressDecision $exe @($exe) $minimum User $exe.Owner $false {} $idle $noLaunch $verifyAbsent
 Assert-Equal $r.Plan Remove 'Owner can audit eligible EXE'
+$item.Code = '{00000000-0000-4000-8000-000000000001}'
+$updated.Code = $item.Code
 $r = Invoke-ExpressDecision $item @($item,$updated) $minimum Machine '' $true {} $idle $noLaunch $verifyAbsent
-Assert-Equal $r.Reason SharedOrUnresolvedLocation 'Shared root blocks removal'
+Assert-Equal $r.Reason AmbiguousMsiProductRegistration 'Duplicate ProductCode blocks ambiguous removal'
+$updated.Code = ''
 $r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true { @{ Items = @() } } $idle $noLaunch $verifyAbsent
 Assert-Equal $r.Action Skipped 'Repeat or vanished registration never launches'
 Assert-Equal $script:calls 0 'Guards prevent launches'
@@ -209,55 +212,34 @@ Assert-Equal ((Get-PilotResourceOverlap $publicReport $corporateReport) -like 'C
     }
     Assert-Equal $corporateEvidence.Path "$corporateRoot\eXpress_Corporate.exe" 'Corporate executable resolved from its own component'
 
-    $candidate = New-ItemFixture Public '3.67.45.56050'
+    $candidate = New-ItemFixture Public '3.42.49.44724'
     $protected = New-ItemFixture Corporate '3.78.62.63106'
     $candidate.Root = $publicRoot
     $protected.Root = $corporateRoot
     $protected.Id = 'Machine|Corporate'
-    $protected.Name = 'eXpress_Corporate'
+    $candidate.Code = [guid]::NewGuid().ToString('B')
+    $protected.Code = [guid]::NewGuid().ToString('B')
+    $sharedId = '{4171FB60-FDC5-46CF-A4D8-4AE9CADB4BE9}'
     $candidate | Add-Member -NotePropertyMembers @{
-        ResourceEvidence = 'MsiFileComponents'; ComponentIds = $publicEvidence.Components
-        ResourcePaths = $publicEvidence.Paths
+        ComponentIds = @($sharedId); ResourceEvidence = 'Unavailable'; Exe = $publicEvidence.Path
     }
     $protected | Add-Member -NotePropertyMembers @{
-        ResourceEvidence = 'MsiFileComponents'; ComponentIds = $corporateEvidence.Components
-        ResourcePaths = $corporateEvidence.Paths
+        ComponentIds = @($sharedId); ResourceEvidence = 'Unavailable'; Exe = $corporateEvidence.Path
     }
     $result = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $false {} $idle $noLaunch $verifyAbsent
-    Assert-Equal $result.Plan Remove 'Reviewed ordinary MSI eligible beside a disjoint Corporate installation'
-    Assert-Equal $result.ResourceCheck NoObservedOverlap 'Audit reports checked distinct MSI resources'
+    Assert-Equal $result.Plan Remove 'Public 3.42.49.44724 is selected without a pilot despite shared MSI GUID'
+    Assert-Equal $result.SharedMsiComponents $sharedId 'Shared MSI GUID is diagnostic only'
     Assert-Equal (Get-ExpressPlan $protected $minimum Machine '').Plan Keep 'Corporate four-field build is preserved'
-    $originalPaths = $candidate.ResourcePaths
-    $candidate.ResourcePaths = @($originalPaths) + @("$corporateRoot\plugin.dll")
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'File below Corporate root blocks ordinary removal'
-    $candidate.ResourcePaths = $originalPaths
-    $protected.ComponentIds = @($publicId)
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Shared GUID blocks removal despite distinct folders'
-    $result = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $false {} $idle $noLaunch $verifyAbsent
-    Assert-Equal $result.Reason "SharedMsiComponent:$publicId" 'Pilot audit reports the blocked shared GUID'
-    $pilotId = '{4171FB60-FDC5-46CF-A4D8-4AE9CADB4BE9}'
-    $candidate.ComponentIds = @($pilotId)
-    $protected.ComponentIds = @($pilotId)
-    $candidate | Add-Member -NotePropertyName PilotPeerId -NotePropertyValue $protected.Id
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $false 'Verified pilot permits only the known shared GUID and peer'
-    $candidate.ResourcePaths = @($candidate.ResourcePaths) + @($protected.ResourcePaths[0])
-    Assert-Equal (Get-ExpressOverlapReason $candidate @($candidate,$protected)) SharedMsiResourcePath 'Real file overlap is distinguished from GUID coincidence'
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Pilot never bypasses overlapping paths'
-    $candidate.ResourcePaths = $originalPaths
-    $protected.ComponentIds += $publicId
-    $candidate.ComponentIds += $publicId
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Pilot does not permit another shared GUID'
-    $candidate.ComponentIds = @($pilotId)
-    $protected.ComponentIds = @($pilotId)
-    $trial = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $true {
+    $result = Invoke-ExpressDecision $candidate @($candidate,$protected) $minimum Machine '' $true {
         @{ Items = @($candidate,$protected); Blocked = $false }
-    } $idle $goodLaunch $verifyAbsent { 'CorporateMismatch:ConfigurationMatches' }
-    Assert-Equal $trial.Action Error 'Corporate changes stop subsequent operations'
-    Assert-Equal $trial.Reason CorporateVerificationFailed 'Corporate mismatch reported after launch'
-    $protected.ComponentIds = $corporateEvidence.Components
-    $protected.ResourceEvidence = 'Unavailable'
-    Assert-Equal (Test-ExpressOverlap $candidate @($candidate,$protected)) $true 'Unregistered or unresolved Corporate blocks removal'
-    $protected.ResourceEvidence = 'MsiFileComponents'
+    } $idle {
+        param($item)
+        if ($item.Code -ne $candidate.Code) { throw 'Wrong product sent to uninstaller' }
+        @{ Code = 0 }
+    } $verifyAbsent
+    Assert-Equal $result.Action Removed 'Confirmed Public ProductCode is sent to uninstaller despite shared MSI GUID'
+    $protected.Exe = $candidate.Exe
+    Assert-Equal (Get-ExpressTargetConflict $candidate @($candidate,$protected)) AmbiguousTargetExecutable 'A genuinely ambiguous executable is not closed'
 
 }
 $target = [pscustomobject]@{
@@ -302,19 +284,26 @@ foreach ($versioned in @((New-ItemFixture Public '3.50'), (New-ItemFixture Corpo
         & $record (New-ExpressProcessEvent $target 'Graceful' 'Exited')
     }
     $launchTarget = { $script:processTrace.Add('Launch'); @{ Code = 1603 } }
-    $r = Invoke-ExpressDecision $versioned @($versioned) $minimum Machine '' $true $refreshTarget $idle $launchTarget $verifyAbsent $null $closeTarget
+    $r = Invoke-ExpressDecision $versioned @($versioned) $minimum Machine '' $true $refreshTarget $idle $launchTarget $verifyAbsent $closeTarget
     Assert-Equal ($script:processTrace -join ',') 'Refresh,Close,Refresh,Launch' "Verified closure before uninstall for $($versioned.Edition)"
     Assert-Equal $r.ProcessEvents[0].Outcome Exited 'Process report survives failed uninstall'
 }
-$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $false { throw 'Unexpected refresh' } $idle $noLaunch $verifyAbsent $null { throw 'Unexpected close' }
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $false { throw 'Unexpected refresh' } $idle $noLaunch $verifyAbsent { throw 'Unexpected close' }
 Assert-Equal $r.ProcessEvents.Count 0 'Audit never runs closure callback'
-$r = Invoke-ExpressDecision $updated @($updated) $minimum Machine '' $true { throw 'Unexpected refresh' } $idle $noLaunch $verifyAbsent $null { throw 'Unexpected close' }
+$r = Invoke-ExpressDecision $updated @($updated) $minimum Machine '' $true { throw 'Unexpected refresh' } $idle $noLaunch $verifyAbsent { throw 'Unexpected close' }
 Assert-Equal $r.Plan Keep 'Protected Corporate does not run closure callback'
-$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true { @{ Items = @($item,$updated) } } $idle $noLaunch $verifyAbsent $null { throw 'Unexpected close' }
-Assert-Equal $r.Action Skipped 'New shared resource blocks closure before uninstall'
-$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame { 'ExpressProcessReappeared' } $noLaunch $verifyAbsent $null {}
+$updated.Code = $item.Code
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true { @{ Items = @($item,$updated) } } $idle $noLaunch $verifyAbsent { throw 'Unexpected close' }
+Assert-Equal $r.Action Skipped 'New ambiguous registration blocks closure before uninstall'
+$updated.Code = ''
+$invalid = New-ItemFixture Public 'not-a-version'
+$invalid.Issue = 'UnknownOrConflictingFileVersion'
+$r = Invoke-ExpressDecision $invalid @($invalid) $minimum Machine '' $true {} $idle $noLaunch $verifyAbsent
+Assert-Equal $r.Action Error 'Malformed installed version is a reported error'
+Assert-Equal (Get-ExpressExitCode @([pscustomobject]$r)) 3 'Invalid installation does not appear successful'
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame { 'ExpressProcessReappeared' } $noLaunch $verifyAbsent {}
 Assert-Equal $r.Reason ExpressProcessReappeared 'Final process recheck blocks launch'
-$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame $idle $noLaunch $verifyAbsent $null { 'ExpressForceCloseTimedOut' }
+$r = Invoke-ExpressDecision $item @($item) $minimum Machine '' $true $refreshSame $idle $noLaunch $verifyAbsent { 'ExpressForceCloseTimedOut' }
 Assert-Equal $r.Reason ExpressForceCloseTimedOut 'Failed force blocks uninstall'
 
 $inventoryTokens = $null

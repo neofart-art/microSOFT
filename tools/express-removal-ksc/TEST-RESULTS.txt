@@ -1,11 +1,9 @@
 Проверки пакета eXpress Removal
-Дата 04.12.2026
-Локальная среда Debian Linux, PowerShell 7.4.19. Результаты заглушек приведены ниже.
-Windows PowerShell 5.1 и штатный аудит Windows проверяются в GitHub Actions на windows-2022.
-Первый успешный прогон Windows на 0a62a3f:
-https://github.com/neofart-art/microSOFT/actions/runs/47334686746
-Штатный аудит прочитал оба машинных представления реестра без запуска деинсталляторов.
-Ручное удаление Public 3.67.45.56050 на M-TRUSHKINNEW и сохранение Corporate 3.78.62.63106 подтверждены пользователем на предыдущей версии. Новый режим закрытия через реальный KSC под SYSTEM ещё не проверен.
+Дата 07.12.2026
+Локальный прогон с заглушками: Debian Linux, PowerShell 7.4.19.
+Windows PowerShell 5.1, аудит Windows, нативные тесты и коды BAT проверяются в workflow eXpress removal Windows PowerShell.
+Предыдущий ручной тест Public 3.67.45.56050 и аудит KSC под SYSTEM подтверждены пользователем.
+Деинсталляция Public 3.42.49.44724 через обновлённый пакет KSC не проверена.
 
 PASS Public 1.0
 PASS Public 3.76.62
@@ -47,7 +45,7 @@ PASS SYSTEM cannot launch user EXE
 PASS Another user cannot launch user EXE
 PASS Potential shared AppData blocks EXE removal
 PASS Owner can audit eligible EXE
-PASS Shared root blocks removal
+PASS Duplicate ProductCode blocks ambiguous removal
 PASS Repeat or vanished registration never launches
 PASS Guards prevent launches
 PASS Success requires verified absence
@@ -102,19 +100,11 @@ PASS Complete file component inventory
 PASS A plausible executable cannot replace MSI path proof
 PASS Unexpected registered key filename rejected
 PASS Corporate executable resolved from its own component
-PASS Reviewed ordinary MSI eligible beside a disjoint Corporate installation
-PASS Audit reports checked distinct MSI resources
+PASS Public 3.42.49.44724 is selected without a pilot despite shared MSI GUID
+PASS Shared MSI GUID is diagnostic only
 PASS Corporate four-field build is preserved
-PASS File below Corporate root blocks ordinary removal
-PASS Shared GUID blocks removal despite distinct folders
-PASS Pilot audit reports the blocked shared GUID
-PASS Verified pilot permits only the known shared GUID and peer
-PASS Real file overlap is distinguished from GUID coincidence
-PASS Pilot never bypasses overlapping paths
-PASS Pilot does not permit another shared GUID
-PASS Corporate changes stop subsequent operations
-PASS Corporate mismatch reported after launch
-PASS Unregistered or unresolved Corporate blocks removal
+PASS Confirmed Public ProductCode is sent to uninstaller despite shared MSI GUID
+PASS A genuinely ambiguous executable is not closed
 PASS A tray process is Busy without approval to force
 PASS Graceful only never attempts to force
 PASS Tray process exits after explicit force permission
@@ -129,7 +119,9 @@ PASS Verified closure before uninstall for Corporate
 PASS Process report survives failed uninstall
 PASS Audit never runs closure callback
 PASS Protected Corporate does not run closure callback
-PASS New shared resource blocks closure before uninstall
+PASS New ambiguous registration blocks closure before uninstall
+PASS Malformed installed version is a reported error
+PASS Invalid installation does not appear successful
 PASS Final process recheck blocks launch
 PASS Failed force blocks uninstall
 PASS Inventory does not assign to the read-only HOME variable
@@ -145,4 +137,4 @@ PASS Parse Remove-Express.ps1
 PASS Parse SharedComponentEvidence.ps1
 PASS Parse TargetProcesses.ps1
 PASS Parse Test-Express.ps1
-TOTAL 138 passed.
+TOTAL 132 passed.

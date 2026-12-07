@@ -117,7 +117,7 @@ function Get-ExpressEvidence($Record, $Installer, [string]$Sid, [bool]$Diagnosti
         FileVersion = ''; FileProductVersion = ''; MsiName = ''; MsiVersion = ''; MsiPublisher = ''
         Fingerprint = ''; ProfilePath = $Record.ProfilePath; RegistryVersion = $Record.Version
         MsiComponent = ''; MsiPath = ''; MsiKeyPath = ''; ResourceEvidence = 'Unavailable'; MsiTransformsPresent = $false
-        ComponentIds = @(); ResourcePaths = @(); PilotPeerId = ''; PilotIssue = ''
+        ComponentIds = @(); ResourcePaths = @()
     }
     if ($Record.IsMsi) { $item.Type = 'MSI' }
     try {
@@ -228,8 +228,7 @@ function Get-ExpressEvidence($Record, $Installer, [string]$Sid, [bool]$Diagnosti
         if ($Diagnostic) { $item.Issue = 'DiagnosticOnly' }
         $item.Fingerprint = (@($item.Edition, $fileVersion, $item.Root, $item.Name, $item.Publisher,
             $item.Code, $item.AppHash, $item.CacheHash, $item.UninstallerHash, $item.MsiComponent,
-            $item.ResourceEvidence) + @($item.ResourcePaths | Sort-Object) +
-            @($item.ComponentIds | Sort-Object)) -join '|'
+            $item.MsiPath, $item.MsiKeyPath) -join '|')
     } catch {
         $item.Issue = 'EvidenceUnavailable:' + $_.Exception.GetType().Name
     }
@@ -295,6 +294,9 @@ function Get-ExpressInventory( $Installer, [string]$Sid, [string]$Context, [bool
                 }
             }
         } finally { $list.Dispose() }
+    } catch {
+        if ($Context -eq 'User') { $blocked = $true }
+        $coverage.Add(@{ Owner = 'UserProfiles'; View = $views[0]; Status = 'Unavailable'; Issue = 'ProfileListReadFailed' })
     } finally { $hklm.Dispose() }
     if ($Context -eq 'User' -and !$homes.ContainsKey($Sid)) { $homes[$Sid] = Get-SafeLocalPath $env:USERPROFILE }
 
@@ -309,9 +311,13 @@ function Get-ExpressInventory( $Installer, [string]$Sid, [string]$Context, [bool
                 $blocked = $true
                 $coverage.Add(@{ Owner = 'Machine'; View = $view; Status = 'Unavailable'; Issue = 'RegistryReadFailed' })
             }
-            $owners = @($homes.Keys + @($users.GetSubKeyNames() | Where-Object {
-                $_ -match '\AS-1-(?:5-21|12-1)-[0-9-]+\z'
-            }) | Sort-Object -Unique)
+            $loaded = @()
+            try { $loaded = @($users.GetSubKeyNames() | Where-Object { $_ -match '\AS-1-(?:5-21|12-1)-[0-9-]+\z' }) }
+            catch {
+                if ($Context -eq 'User') { $blocked = $true }
+                $coverage.Add(@{ Owner = 'UserProfiles'; View = $view; Status = 'Unavailable'; Issue = 'UserHiveListReadFailed' })
+            }
+            $owners = @($homes.Keys + $loaded | Sort-Object -Unique)
             foreach ($owner in $owners) {
                 $status = 'Scanned'
                 $issue = ''

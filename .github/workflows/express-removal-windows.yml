@@ -147,3 +147,23 @@ jobs:
             throw "Unexpected audit package exit code $launcherCode"
           }
           exit 0
+
+      - name: Validate KSC BAT result and process exit codes
+        run: |
+          $fixture = Join-Path $env:RUNNER_TEMP 'KSC result fixture'
+          $null = New-Item -ItemType Directory -Path $fixture
+          Copy-Item -LiteralPath 'Audit.bat','Execute.bat' -Destination $fixture
+          Set-Content -LiteralPath (Join-Path $fixture 'Remove-Express.ps1') -Value 'exit ([int]$env:EXPRESS_FIXTURE_EXIT)'
+          foreach ($launcher in 'Audit','Execute') {
+            foreach ($code in 0,2,3,4) {
+              $env:EXPRESS_FIXTURE_EXIT = "$code"
+              $bat = Join-Path $fixture ($launcher + '.bat')
+              & $env:ComSpec /d /c ('call "{0}"' -f $bat)
+              if ($LASTEXITCODE -ne $code) { throw "BAT lost exit $code" }
+              $result = Get-Content -LiteralPath (Join-Path $fixture ($launcher + '.result'))
+              if ($result.Count -ne 2 -or $result[0] -ne '[ResponseResult]' -or $result[1] -ne "ResultCode=$code") {
+                throw "KSC result lost exit $code"
+              }
+            }
+          }
+          exit 0

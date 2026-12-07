@@ -11,4 +11,5 @@ if not "%RC%"=="0" if not "%RC%"=="2" if not "%RC%"=="3" echo PowerShell startup
 if not "%RC%"=="0" if not "%RC%"=="2" if not "%RC%"=="3" set "RC=4"
 (echo [ResponseResult]
 echo ResultCode=%RC%) > Audit.result
+"%SystemRoot%\System32\findstr.exe" /x /c:"ResultCode=%RC%" Audit.result >nul || exit /b 4
 exit /b %RC%
