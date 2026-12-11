@@ -1,0 +1,24 @@
+{
+  "web": {
+    "host": "172.31.0.240",
+    "port": 18084
+  },
+  "database": "/var/lib/print-station/print-station.sqlite3",
+  "poll": {
+    "status_interval": 60,
+    "readings_interval": 900,
+    "timeout": 1.5,
+    "retries": 1
+  },
+  "devices": [
+    {
+      "id": "reception-m430",
+      "model": "HP LaserJet Enterprise MFP M430",
+      "name": "PRINTER 6",
+      "location": "Ресепшн",
+      "host": "172.31.17.253",
+      "port": 161,
+      "community": "REPLACE_WITH_READ_COMMUNITY"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+[Unit]
+Description=Print Station printer monitoring
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=print-station
+Group=print-station
+WorkingDirectory=/opt/print-station
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 -m print_station serve
+Environment=PYTHONPATH=/opt/print-station/app
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=20
+TimeoutStopSec=15
+UMask=0027
+StateDirectory=print-station
+StateDirectoryMode=0750
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
