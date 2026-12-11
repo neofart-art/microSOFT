@@ -1,4 +1,4 @@
-name: Печатный станок
+name: Мониторинг печати
 
 on:
   push:
@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     env:
       PYTHONDONTWRITEBYTECODE: '1'
-      ARCHIVE: print-station-0.1.1-ubuntu-amd64.tar.gz
+      ARCHIVE: print-station-0.1.2-ubuntu-amd64.tar.gz
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -43,20 +43,23 @@ jobs:
           test -x install.sh
           test -f packaging/print-station.service
           bash -n install.sh
+          test -s app/print_station/static/printer.svg
+          version=$(PYTHONPATH=app /usr/bin/python3.10 -m print_station --version)
+          test "print-station-${version##* }-ubuntu-amd64.tar.gz" = "$ARCHIVE"
           PYTHONPATH=app /usr/bin/python3.10 -m print_station --config packaging/config.example.json check
 
       - name: Прикрепить установочный архив
         id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: print-station-0.1.1-ubuntu-amd64
+          name: print-station-0.1.2-ubuntu-amd64
           path: dist/${{ env.ARCHIVE }}
           if-no-files-found: error
 
       - name: Скачать опубликованный артефакт
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: print-station-0.1.1-ubuntu-amd64
+          name: print-station-0.1.2-ubuntu-amd64
           path: downloaded
 
       - name: Сверить скачанный архив

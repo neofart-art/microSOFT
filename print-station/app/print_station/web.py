@@ -6,11 +6,16 @@ from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+from . import APP_NAME
 from .collect import ERROR_NAMES
 from .history import MOSCOW, date_range, summarize
 
 
 STATIC = Path(__file__).with_name("static")
+ASSETS = {
+    "/station.css": "text/css; charset=utf-8",
+    "/printer.svg": "image/svg+xml",
+}
 SECTIONS = {
     "status": "Состояние устройства",
     "supplies": "Расходные материалы",
@@ -137,7 +142,7 @@ def device_list(devices, params):
     sort = device_sort(params)
     rows = [
         (nav_link(row["name"], path(row["id"])), h(row["model"]), h(row["host"]), h(row["location"]),
-         CONNECTIONS[row["connection"]], stamp(row["response_at"]))
+         connection_status(row["connection"]), stamp(row["response_at"]))
         for row in sorted_devices(devices, sort)
     ]
     headers = [(key, label, direction) for key, (label, direction, _) in DEVICE_COLUMNS.items()]
@@ -145,10 +150,12 @@ def device_list(devices, params):
 
 
 def layout(title, content, device=None, view=None):
+    page_title = APP_NAME
     heading = ""
     navigation = ""
     sidebar = ""
     if device is not None:
+        page_title = f"{device['name']} — {APP_NAME}"
         heading = f"""
 <div class="device-model">{h(device['model'])}</div>
 <div class="device-meta">{h(device['name'])} <span>·</span> {h(device['host'])} <span>·</span> {h(device['location'])}</div>"""
@@ -156,7 +163,7 @@ def layout(title, content, device=None, view=None):
             nav_link("Сведения", path(device["id"]), view in SECTIONS),
             nav_link("Журнал событий", path(device["id"], "events"), view == "events"),
         ))
-        navigation = f'<div class="nav-band"><nav aria-label="Главное меню">{top}</nav></div>'
+        navigation = f'<div class="nav-band"><nav class="shell" aria-label="Разделы устройства">{top}</nav></div>'
         if view in SECTIONS:
             links = "".join(nav_link(label, path(device["id"], key), view == key)
                             for key, label in SECTIONS.items())
@@ -168,10 +175,12 @@ def layout(title, content, device=None, view=None):
         main = f'<main aria-label="{h(title)}">{content}</main>'
     return f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{h(title)} · Печатный станок</title><link rel="stylesheet" href="/station.css"></head>
-<body><header class="masthead"><a class="brand" href="/"><span class="brand-icon" aria-hidden="true"></span>Печатный станок</a>{heading}</header>
+<title>{h(page_title)}</title><link rel="stylesheet" href="/station.css">
+<link rel="icon" href="/printer.svg" type="image/svg+xml"></head>
+<body><header class="masthead"><div class="shell"><a class="brand" href="/"><img class="brand-icon"
+src="/printer.svg" alt="" width="36" height="36">{APP_NAME}</a>{heading}</div></header>
 {navigation}
-<div class="{workspace}">{sidebar}{main}</div>
+<div class="shell {workspace}">{sidebar}{main}</div>
 </body></html>"""
 
 
@@ -190,8 +199,11 @@ def group_note(poll, device):
     return f'<p class="notice">{state or "Нет данных"}</p>'
 
 
+def connection_status(connection):
+    return f'<strong class="connection {connection}">{CONNECTIONS[connection]}</strong>'
+
+
 def status_summary(device, poll, events):
-    connection = device["connection"]
     status = "Ожидание опроса"
     if poll and poll["outcome"]:
         status = {"ok": "Активных стандартных ошибок нет", "unavailable": "Нет данных",
@@ -208,7 +220,7 @@ def status_summary(device, poll, events):
     last = stamp(device["response_at"])
     last = f"{last} МСК" if device["response_at"] else last
     return f"""<section class="summary" aria-label="Состояние связи и ошибки">
-<div><span class="label">Связь</span><strong class="connection {connection}">{CONNECTIONS[connection]}</strong></div>
+<div><span class="label">Связь</span>{connection_status(device["connection"])}</div>
 <div><span class="label">Последний ответ</span><strong>{last}</strong></div>
 <div class="error-summary"><span class="label">Стандартные ошибки</span><strong>{status}</strong>{listing}</div>
 </section>"""
@@ -326,7 +338,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -334,8 +346,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         try:
             url = urlsplit(self.path)
-            if url.path == "/station.css":
-                self.send_content(200, "text/css; charset=utf-8", (STATIC / "station.css").read_bytes())
+            if url.path in ASSETS:
+                self.send_content(200, ASSETS[url.path], (STATIC / url.path[1:]).read_bytes())
                 return
             if url.path != "/":
                 self.send_error(404)

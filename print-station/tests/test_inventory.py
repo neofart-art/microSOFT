@@ -70,6 +70,12 @@ class InventoryTests(unittest.TestCase):
         for fragment in ("nav-band", "device-model", "<h1>", "REMOVED"):
             self.assertNotIn(fragment, home)
         self.assertIn('<a class="brand" href="/">', home)
+        self.assertIn('<title>Мониторинг печати</title>', home)
+        self.assertIn('<link rel="icon" href="/printer.svg" type="image/svg+xml">', home)
+        self.assertIn('src="/printer.svg" alt=""', home)
+        self.assertIn('<strong class="connection waiting">Ожидание опроса</strong>', home)
+        self.assertIn('<svg xmlns="http://www.w3.org/2000/svg"',
+                      self.fetch(port, "/printer.svg", "image/svg+xml"))
         self.assertIn('aria-sort="ascending"><a href="/?sort=name&amp;dir=desc"', home)
         self.assertIn('href="/?sort=last&amp;dir=desc"', home)
         self.assertEqual(len(re.findall(r"/\?sort=", home)), 6)
@@ -83,6 +89,7 @@ class InventoryTests(unittest.TestCase):
         self.assertIn("172.31.0.9", east)
         self.assertNotIn("172.31.0.151", east)
         card = self.fetch(port, "/?device=openspace-m611&view=status")
+        self.assertIn("<title>PRINTER 7 — Мониторинг печати</title>", card)
         self.assertIn("HP M611", card)
         self.assertIn("172.31.1.28", card)
         self.assertIn("Опенспейс", card)
@@ -97,9 +104,10 @@ class InventoryTests(unittest.TestCase):
         self.assertIn('<a class="brand" href="/">', events)
         self.assertIn("Событий пока нет", events)
 
-    def fetch(self, port, path):
+    def fetch(self, port, path, content_type="text/html; charset=utf-8"):
         with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=2)) as conn:
             conn.request("GET", path)
             response = conn.getresponse()
             self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), content_type)
             return response.read().decode()

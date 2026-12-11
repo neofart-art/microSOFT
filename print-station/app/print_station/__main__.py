@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from threading import Event, Thread
 
+from . import APP_NAME, __version__
 from .collect import Scheduler
 from .config import COMMUNITY_PLACEHOLDER, load
 from .storage import Store
@@ -77,7 +78,8 @@ def serve(settings):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Печатный станок")
+    parser = argparse.ArgumentParser(description=APP_NAME)
+    parser.add_argument("--version", action="version", version=f"{APP_NAME} {__version__}")
     parser.add_argument("--config", default="/etc/print-station/config.json")
     sub = parser.add_subparsers(dest="command")
     sub.add_parser("check", help="проверить конфигурацию")

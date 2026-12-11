@@ -38,12 +38,12 @@ if [[ ! -e "$configuration/config.json" ]]; then
     install -o root -g print-station -m 0640 "$root/packaging/config.example.json" "$configuration/config.json"
 fi
 
-release=$(mktemp -d "$code/releases/0.1.1.XXXXXXXX")
+release=$(mktemp -d "$code/releases/0.1.2.XXXXXXXX")
 trap 'rm -rf -- "$release"' EXIT
 chmod 0755 "$release"
 install -d -m 0755 "$release/print_station/static"
 install -m 0644 "$root"/app/print_station/*.py "$release/print_station/"
-install -m 0644 "$root/app/print_station/static/station.css" "$release/print_station/static/"
+install -m 0644 "$root/app/print_station/static/"{station.css,printer.svg} "$release/print_station/static/"
 runuser -u print-station -- env PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$release" /usr/bin/python3 -m print_station check
 
 install -m 0644 "$root/packaging/$service" "/etc/systemd/system/$service"

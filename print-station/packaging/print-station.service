@@ -1,5 +1,5 @@
 [Unit]
-Description=Print Station printer monitoring
+Description=Print Monitoring
 Wants=network-online.target
 After=network-online.target
 StartLimitIntervalSec=0
