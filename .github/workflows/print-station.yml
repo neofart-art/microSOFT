@@ -46,8 +46,22 @@ jobs:
           PYTHONPATH=app /usr/bin/python3.10 -m print_station --config packaging/config.example.json check
 
       - name: Прикрепить установочный архив
+        id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: print-station-0.1-ubuntu-amd64
           path: dist/${{ env.ARCHIVE }}
           if-no-files-found: error
+
+      - name: Скачать опубликованный артефакт
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          name: print-station-0.1-ubuntu-amd64
+          path: downloaded
+
+      - name: Сверить скачанный архив
+        env:
+          ARTIFACT_URL: ${{ steps.upload.outputs.artifact-url }}
+        run: |
+          cmp "dist/$ARCHIVE" "downloaded/$ARCHIVE"
+          printf '[Скачать установочный архив](%s)\n' "$ARTIFACT_URL" >> "$GITHUB_STEP_SUMMARY"
