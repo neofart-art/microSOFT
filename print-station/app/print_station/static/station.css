@@ -58,8 +58,6 @@ a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visibl
     display: grid;
     overflow: hidden;
 }
-.inventory { margin-top: 0; }
-.inventory main { padding: 0; }
 .has-side { grid-template-columns: 220px minmax(0, 1fr); }
 aside { border-right: 1px solid var(--line); background: #f7f9fb; }
 aside nav { display: flex; flex-direction: column; padding: 23px 12px; gap: 5px; }
@@ -150,6 +148,11 @@ button { cursor: pointer; color: white; background: #005e92; }
     .nav-band a { padding: 10px 9px; font-size: .9rem; }
     main { padding: 16px 12px 20px; }
     .summary { grid-template-columns: minmax(0, 1fr); }
+}
+.device-list { min-width: 52rem; }
+.device-list td:nth-child(3), .device-list td:last-child {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
 }
 .device-list tbody tr { position: relative; }
 .device-list tbody tr:hover { background: #e7f2f8; }
