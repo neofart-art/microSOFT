@@ -19,11 +19,12 @@ a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visibl
     padding: 23px var(--gutter) 26px;
 }
 .brand {
-    display: flex;
+    display: inline-flex;
     gap: 10px;
     align-items: center;
     font-weight: 700;
     color: #3d4c5a;
+    text-decoration: none;
 }
 .brand-icon {
     width: 23px;
@@ -57,6 +58,8 @@ a:focus-visible, button:focus-visible, input:focus-visible, summary:focus-visibl
     display: grid;
     overflow: hidden;
 }
+.inventory { margin-top: 0; }
+.inventory main { padding: 0; }
 .has-side { grid-template-columns: 220px minmax(0, 1fr); }
 aside { border-right: 1px solid var(--line); background: #f7f9fb; }
 aside nav { display: flex; flex-direction: column; padding: 23px 12px; gap: 5px; }
@@ -150,5 +153,16 @@ button { cursor: pointer; color: white; background: #005e92; }
 }
 .device-list tbody tr { position: relative; }
 .device-list tbody tr:hover { background: #e7f2f8; }
-.device-list a { font-weight: 700; }
-.device-list a::after { content: ""; position: absolute; inset: 0; }
+.history-note { margin: 0 0 10px; color: #455566; }
+.device-list th { padding: 0; }
+.device-list th a {
+    display: block;
+    padding: 9px 11px;
+    color: white;
+    text-decoration: none;
+    white-space: nowrap;
+}
+.device-list th a:hover, .device-list th[aria-sort] { background: #33566d; }
+.device-list th a:focus-visible { outline-color: #aee4ff; outline-offset: -3px; }
+.device-list td a { font-weight: 700; }
+.device-list td a::after { content: ""; position: absolute; inset: 0; }

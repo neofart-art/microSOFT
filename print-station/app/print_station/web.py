@@ -1,6 +1,8 @@
+import re
 from datetime import datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -64,8 +66,12 @@ def known(value):
     return "—" if value is None else h(value)
 
 
-def table(headers, rows, css=""):
-    head = "".join(f'<th scope="col">{h(name)}</th>' for name in headers)
+def table(headers, rows, css="", sort=None):
+    if sort is None:
+        head = "".join(f'<th scope="col">{h(name)}</th>' for name in headers)
+    else:
+        head = "".join(sort_header(key, name, first_direction, sort)
+                       for key, name, first_direction in headers)
     body = "".join("<tr>" + "".join(f"<td>{cell}</td>" for cell in row) + "</tr>" for row in rows)
     return f'<div class="table-wrap"><table class="{css}"><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>'
 
@@ -75,24 +81,97 @@ def nav_link(label, href, active=False):
     return f'<a href="{h(href)}"{current}>{h(label)}</a>'
 
 
-def layout(device, view, title, content):
-    top = "".join((
-        nav_link("Устройства", path(device["id"], "devices"), view == "devices"),
-        nav_link("Сведения", path(device["id"]), view in SECTIONS),
-        nav_link("Журнал событий", path(device["id"], "events"), view == "events"),
-    ))
-    links = "".join(nav_link(label, path(device["id"], key), view == key)
-                    for key, label in SECTIONS.items())
-    sidebar = f'<aside><nav aria-label="Сведения об устройстве">{links}</nav></aside>' if view in SECTIONS else ""
+def natural_name(value):
+    return tuple(int(part) if index % 2 else part
+                 for index, part in enumerate(re.split(r"(\d+)", value.casefold())))
+
+
+def numeric_ip(device):
+    return int(IPv4Address(device["host"]))
+
+
+CONNECTION_ORDER = {"offline": 0, "stale": 1, "waiting": 2, "online": 3}
+DEVICE_COLUMNS = {
+    "name": ("Устройство", "asc", lambda row: natural_name(row["name"])),
+    "model": ("Модель", "asc", lambda row: row["model"].casefold()),
+    "ip": ("IP-адрес", "asc", numeric_ip),
+    "location": ("Место", "asc", lambda row: row["location"].casefold()),
+    "connection": ("Связь", "asc", lambda row: CONNECTION_ORDER[row["connection"]]),
+    "last": ("Последний ответ, МСК", "desc", lambda row: datetime.fromisoformat(row["response_at"])),
+}
+
+
+def device_sort(params):
+    key = params.get("sort", ["name"])[0]
+    if key in DEVICE_COLUMNS:
+        direction = params.get("dir", [DEVICE_COLUMNS[key][1]])[0]
+        if direction in ("asc", "desc"):
+            return key, direction
+    return "name", "asc"
+
+
+def sort_header(key, label, first_direction, sort):
+    active = key == sort[0]
+    direction = sort[1]
+    next_direction = {"asc": "desc", "desc": "asc"}[direction] if active else first_direction
+    href = h("/?" + urlencode({"sort": key, "dir": next_direction}))
+    marker, aria = "", ""
+    if active:
+        arrow, state = ("↑", "ascending") if direction == "asc" else ("↓", "descending")
+        marker = f' <span aria-hidden="true">{arrow}</span>'
+        aria = f' aria-sort="{state}"'
+    return f'<th scope="col"{aria}><a href="{href}">{h(label)}{marker}</a></th>'
+
+
+def sorted_devices(devices, sort):
+    key, direction = sort
+    ordered = sorted(devices, key=lambda row: (numeric_ip(row), row["id"]))
+    missing = []
+    if key == "last":
+        missing = [row for row in ordered if not row["response_at"]]
+        ordered = [row for row in ordered if row["response_at"]]
+    return sorted(ordered, key=DEVICE_COLUMNS[key][2], reverse=direction == "desc") + missing
+
+
+def device_list(devices, params):
+    sort = device_sort(params)
+    rows = [
+        (nav_link(row["name"], path(row["id"])), h(row["model"]), h(row["host"]), h(row["location"]),
+         CONNECTIONS[row["connection"]], stamp(row["response_at"]))
+        for row in sorted_devices(devices, sort)
+    ]
+    headers = [(key, label, direction) for key, (label, direction, _) in DEVICE_COLUMNS.items()]
+    return table(headers, rows, "device-list", sort=sort)
+
+
+def layout(title, content, device=None, view=None):
+    heading = ""
+    navigation = ""
+    sidebar = ""
+    if device is not None:
+        heading = f"""
+<div class="device-model">{h(device['model'])}</div>
+<div class="device-meta">{h(device['name'])} <span>·</span> {h(device['host'])} <span>·</span> {h(device['location'])}</div>"""
+        top = "".join((
+            nav_link("Сведения", path(device["id"]), view in SECTIONS),
+            nav_link("Журнал событий", path(device["id"], "events"), view == "events"),
+        ))
+        navigation = f'<div class="nav-band"><nav aria-label="Главное меню">{top}</nav></div>'
+        if view in SECTIONS:
+            links = "".join(nav_link(label, path(device["id"], key), view == key)
+                            for key, label in SECTIONS.items())
+            sidebar = f'<aside><nav aria-label="Сведения об устройстве">{links}</nav></aside>'
+        workspace = "workspace has-side" if sidebar else "workspace"
+        main = f"<main><h1>{h(title)}</h1>{content}</main>"
+    else:
+        workspace = "workspace inventory"
+        main = f'<main aria-label="{h(title)}">{content}</main>'
     return f"""<!doctype html>
 <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{h(title)} · Печатный станок</title><link rel="stylesheet" href="/station.css"></head>
-<body><header class="masthead"><div class="brand"><span class="brand-icon" aria-hidden="true"></span>Печатный станок</div>
-<div class="device-model">{h(device['model'])}</div>
-<div class="device-meta">{h(device['name'])} <span>·</span> {h(device['host'])} <span>·</span> {h(device['location'])}</div></header>
-<div class="nav-band"><nav aria-label="Главное меню">{top}</nav></div>
-<div class="workspace {'has-side' if sidebar else ''}">{sidebar}
-<main><h1>{h(title)}</h1>{content}</main></div>
+<body><header class="masthead"><a class="brand" href="/"><span class="brand-icon" aria-hidden="true"></span>Печатный станок</a>{heading}</header>
+{navigation}
+<div class="{workspace}">{sidebar}{main}</div>
 </body></html>"""
 
 
@@ -217,7 +296,9 @@ def history_panel(store, db, device, params):
         (stamp(row["sampled_at"]), h(row["marker"]), fmt(row["value"]), h(unit_label(row["unit"])),
          h(row["change"] or "—")) for row in history
     ]) if history else ""
-    return section("История показаний", form + (message or summary + samples))
+    note = ('<p class="history-note">История накапливается с момента подключения устройства. '
+            'При каждом успешном опросе сохраняются показание счётчика и время замера.</p>')
+    return section("История показаний", note + form + (message or summary + samples))
 
 
 class Server(ThreadingHTTPServer):
@@ -259,11 +340,11 @@ class Handler(BaseHTTPRequestHandler):
             if url.path != "/":
                 self.send_error(404)
                 return
-            params = parse_qs(url.query, max_num_fields=16)
-            view = params.get("view", ["status"])[0]
+            params = parse_qs(url.query, keep_blank_values=True, max_num_fields=16)
+            view = params.get("view", ["status" if params.get("device", [""])[0] else "devices"])[0]
             device_id = params.get("device", [self.server.ids[0]])[0]
             titles = SECTIONS | {"devices": "Устройства", "events": "Журнал событий"}
-            if device_id not in self.server.ids or view not in titles:
+            if view not in titles or (view != "devices" and device_id not in self.server.ids):
                 self.send_error(404)
                 return
             html = self.render(view, device_id, titles[view], params)
@@ -278,17 +359,12 @@ class Handler(BaseHTTPRequestHandler):
     def render(self, view, device_id, title, params):
         store = self.server.store
         with store.connect(read=True) as db:
-            device = store.device(db, device_id)
             if view == "devices":
-                rows = []
-                for item in self.server.ids:
-                    row = store.device(db, item)
-                    link = nav_link(row["name"], path(item))
-                    rows.append((link, h(row["model"]), h(row["host"]), h(row["location"]),
-                                 CONNECTIONS[row["connection"]], stamp(row["response_at"])))
-                content = table(("Устройство", "Модель", "IP-адрес", "Место", "Связь",
-                                 "Последний ответ, МСК"), rows, "device-list")
-            elif view == "events":
+                devices = [store.device(db, item) for item in self.server.ids]
+                return layout(title, device_list(devices, params))
+
+            device = store.device(db, device_id)
+            if view == "events":
                 rows = [(h(event["name"]), h(event["code"]), stamp(event["opened_at"]),
                          stamp(event["closed_at"]) if event["closed_at"] else "Открыто")
                         for event in store.events(db, device_id)]
@@ -305,6 +381,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif view == "supplies":
                     content = supply_table(polls.get("supplies"), device, diagnostics=True)
                 else:
-                    content = count_table(polls.get("counters"), device)
+                    content = '<p class="history-note">Накопительный счётчик ведёт принтер.</p>'
+                    content += count_table(polls.get("counters"), device)
                     content += history_panel(store, db, device, params)
-            return layout(device, view, title, content)
+            return layout(title, content, device, view)

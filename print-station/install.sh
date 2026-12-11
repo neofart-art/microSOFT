@@ -28,13 +28,17 @@ if ! id print-station >/dev/null 2>&1; then
 fi
 
 install -d -o root -g root -m 0755 "$code" "$code/releases"
-install -d -o root -g print-station -m 0750 "$configuration"
-install -d -o print-station -g print-station -m 0750 "$state"
+if [[ ! -d "$configuration" ]]; then
+    install -d -o root -g print-station -m 0750 "$configuration"
+fi
+if [[ ! -d "$state" ]]; then
+    install -d -o print-station -g print-station -m 0750 "$state"
+fi
 if [[ ! -e "$configuration/config.json" ]]; then
     install -o root -g print-station -m 0640 "$root/packaging/config.example.json" "$configuration/config.json"
 fi
 
-release=$(mktemp -d "$code/releases/0.1.XXXXXXXX")
+release=$(mktemp -d "$code/releases/0.1.1.XXXXXXXX")
 trap 'rm -rf -- "$release"' EXIT
 chmod 0755 "$release"
 install -d -m 0755 "$release/print_station/static"

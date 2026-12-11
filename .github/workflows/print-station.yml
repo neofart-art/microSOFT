@@ -19,7 +19,7 @@ jobs:
     timeout-minutes: 10
     env:
       PYTHONDONTWRITEBYTECODE: '1'
-      ARCHIVE: print-station-0.1-ubuntu-amd64.tar.gz
+      ARCHIVE: print-station-0.1.1-ubuntu-amd64.tar.gz
 
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -49,14 +49,14 @@ jobs:
         id: upload
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: print-station-0.1-ubuntu-amd64
+          name: print-station-0.1.1-ubuntu-amd64
           path: dist/${{ env.ARCHIVE }}
           if-no-files-found: error
 
       - name: Скачать опубликованный артефакт
-        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
-          name: print-station-0.1-ubuntu-amd64
+          name: print-station-0.1.1-ubuntu-amd64
           path: downloaded
 
       - name: Сверить скачанный архив

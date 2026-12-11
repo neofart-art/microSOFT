@@ -138,6 +138,20 @@ class StationTests(unittest.TestCase):
         self.assertEqual(history[3]["change"], "Счётчик уменьшился")
         self.assertEqual(history[1]["change"], "Сменилась единица измерения")
 
+    def test_counter_samples_include_equal_values_and_skip_timeouts(self):
+        first = self.save("counters", 0, {"9.1": {"value": 4595, "unit": 7}})
+        equal = self.save("counters", 1, {"9.1": {"value": 4595, "unit": 7}})
+        self.save("counters", 2, None, reply=False)
+        last = self.save("counters", 3, {"9.1": {"value": 4600, "unit": 7}})
+        lower, upper = date_range({"from": ["2026-12-11"], "to": ["2026-12-11"]})[2:]
+        with self.store.connect(read=True) as db:
+            rows = self.store.counter_history(db, "pilot", lower, upper)
+            self.assertEqual([row["sampled_at"] for row in rows], [first, equal, last])
+            marker = ("9.1", 7)
+            self.assertIsNone(summarize(rows[:1])[0][marker]["first"])
+            self.assertEqual(summarize(rows[:2])[0][marker], {"delta": 0, "first": first, "last": equal})
+            self.assertEqual(summarize(rows)[0][marker], {"delta": 5, "first": first, "last": last})
+
     def test_invalid_ber_and_password_redaction(self):
         with self.assertRaises(DecodeError):
             Reader(b"\x04\x82\x10").read()
@@ -168,7 +182,7 @@ class StationTests(unittest.TestCase):
                     initial = self.wait_for(port, "/", "Ожидание опроса")
                     self.assertNotIn("7\u202f144", initial)
                     agent.rows = rows
-                    status = self.wait_for(port, "/", "≈65%")
+                    status = self.wait_for(port, "/?device=reception-m430", "≈65%")
                     self.assertIn("7\u202f144 отпечатка", status)
                     self.assertIn("Активных стандартных ошибок нет", status)
                     self.assertIn("Черный картридж HP 59A", status)
@@ -183,7 +197,8 @@ class StationTests(unittest.TestCase):
                         else:
                             self.assertIn(expected, body)
                     for _ in range(8):
-                        self.assertIn("Состояние устройства", self.fetch(port, "/"))
+                        self.assertIn("PRINTER 6", self.fetch(port, "/?sort=ip&dir=desc"))
+                        self.assertIn("Состояние устройства", self.fetch(port, "/?device=reception-m430"))
                     self.assertEqual(len(agent.requests), count)
                     self.assertIn("meter.black", self.fetch(port, "/station.css"))
                     with closing(socket.socket()) as bound:
